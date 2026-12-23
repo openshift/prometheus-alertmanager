@@ -14,12 +14,17 @@
 package notify
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,14 +33,21 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/eventrecorder"
+	eventsv2 "github.com/prometheus/alertmanager/eventrecorder/events/v2"
 	"github.com/prometheus/alertmanager/featurecontrol"
 	"github.com/prometheus/alertmanager/nflog"
 	"github.com/prometheus/alertmanager/nflog/nflogpb"
-	"github.com/prometheus/alertmanager/types"
 )
+
+// mutedAlertsFlags enables only the muted alerts feature.
+type mutedAlertsFlags struct{ featurecontrol.NoopFlags }
+
+func (mutedAlertsFlags) EnableMutedAlertsInNflog() bool { return true }
 
 type sendResolved bool
 
@@ -43,15 +55,15 @@ func (s sendResolved) SendResolved() bool {
 	return bool(s)
 }
 
-type notifierFunc func(ctx context.Context, alerts ...*types.Alert) (bool, error)
+type notifierFunc func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict
 
-func (f notifierFunc) Notify(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+func (f notifierFunc) Notify(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 	return f(ctx, alerts...)
 }
 
 type failStage struct{}
 
-func (s failStage) Exec(ctx context.Context, l *slog.Logger, as ...*types.Alert) (context.Context, []*types.Alert, error) {
+func (s failStage) Exec(ctx context.Context, l *slog.Logger, as ...*alert.Alert) (context.Context, []*alert.Alert, error) {
 	return ctx, nil, fmt.Errorf("some error")
 }
 
@@ -59,15 +71,15 @@ type testNflog struct {
 	qres []*nflogpb.Entry
 	qerr error
 
-	logFunc func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error
+	logFunc func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error
 }
 
 func (l *testNflog) Query(p ...nflog.QueryParam) ([]*nflogpb.Entry, error) {
 	return l.qres, l.qerr
 }
 
-func (l *testNflog) Log(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
-	return l.logFunc(r, gkey, firingAlerts, resolvedAlerts, receiverData, expiry)
+func (l *testNflog) Log(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+	return l.logFunc(r, gkey, firingAlerts, resolvedAlerts, mutedAlerts, receiverData, expiry)
 }
 
 func (l *testNflog) GC() (int, error) {
@@ -216,7 +228,7 @@ func TestDedupStageNeedsUpdate(t *testing.T) {
 func TestDedupStageUsesContextNow(t *testing.T) {
 	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	s := &DedupStage{
-		hash: func(*types.Alert) uint64 { return 1 },
+		hash: func(*alert.Alert) uint64 { return 1 },
 		now: func() time.Time {
 			return base.Add(time.Hour)
 		},
@@ -235,7 +247,7 @@ func TestDedupStageUsesContextNow(t *testing.T) {
 	ctx = WithRepeatInterval(ctx, 30*time.Minute)
 	ctx = WithNow(ctx, base.Add(10*time.Minute))
 
-	alerts := []*types.Alert{{Alert: model.Alert{Labels: model.LabelSet{"alertname": "test"}}}}
+	alerts := []*alert.Alert{alert.New(model.Alert{Labels: model.LabelSet{"alertname": "test"}}, time.Time{}, false)}
 
 	_, res, err := s.Exec(ctx, promslog.NewNopLogger(), alerts...)
 	require.NoError(t, err)
@@ -246,7 +258,7 @@ func TestDedupStage(t *testing.T) {
 	i := 0
 	now := utcNow()
 	s := &DedupStage{
-		hash: func(a *types.Alert) uint64 {
+		hash: func(a *alert.Alert) uint64 {
 			res := uint64(i)
 			i++
 			return res
@@ -269,7 +281,11 @@ func TestDedupStage(t *testing.T) {
 
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	alerts := []*types.Alert{{}, {}, {}}
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{}, time.Time{}, false),
+		alert.New(model.Alert{}, time.Time{}, false),
+		alert.New(model.Alert{}, time.Time{}, false),
+	}
 
 	// Must catch notification log query errors.
 	s.nflog = &testNflog{
@@ -338,13 +354,20 @@ func TestDedupStage(t *testing.T) {
 
 func TestMultiStage(t *testing.T) {
 	var (
-		alerts1 = []*types.Alert{{}}
-		alerts2 = []*types.Alert{{}, {}}
-		alerts3 = []*types.Alert{{}, {}, {}}
+		alerts1 = []*alert.Alert{alert.New(model.Alert{}, time.Time{}, false)}
+		alerts2 = []*alert.Alert{
+			alert.New(model.Alert{}, time.Time{}, false),
+			alert.New(model.Alert{}, time.Time{}, false),
+		}
+		alerts3 = []*alert.Alert{
+			alert.New(model.Alert{}, time.Time{}, false),
+			alert.New(model.Alert{}, time.Time{}, false),
+			alert.New(model.Alert{}, time.Time{}, false),
+		}
 	)
 
 	stage := MultiStage{
-		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*types.Alert) (context.Context, []*types.Alert, error) {
+		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
 			if !reflect.DeepEqual(alerts, alerts1) {
 				t.Fatal("Input not equal to input of MultiStage")
 			}
@@ -352,7 +375,7 @@ func TestMultiStage(t *testing.T) {
 			ctx = context.WithValue(ctx, "key", "value")
 			return ctx, alerts2, nil
 		}),
-		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*types.Alert) (context.Context, []*types.Alert, error) {
+		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
 			if !reflect.DeepEqual(alerts, alerts2) {
 				t.Fatal("Input not equal to output of previous stage")
 			}
@@ -387,14 +410,87 @@ func TestMultiStageFailure(t *testing.T) {
 	}
 }
 
+// muteAllStage removes every alert from the pipeline and records them as
+// muted, the way MuteStage does when a silence matches the whole group.
+type muteAllStage struct{}
+
+func (muteAllStage) Exec(ctx context.Context, _ *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
+	return recordMuted(ctx, alerts), nil, nil
+}
+
+func TestMutedMultiStageContinuesWhenAllAlertsMuted(t *testing.T) {
+	var got []*alert.Alert
+	var reached bool
+	stage := MutedMultiStage{
+		muteAllStage{},
+		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
+			reached = true
+			got = alerts
+			return ctx, alerts, nil
+		}),
+	}
+
+	_, alerts, err := stage.Exec(context.Background(), promslog.NewNopLogger(), alert.New(model.Alert{}, time.Time{}, false))
+	require.NoError(t, err)
+	require.Empty(t, alerts)
+	require.True(t, reached, "MutedMultiStage should continue when every alert was muted")
+	require.Empty(t, got, "the muted alerts should not be passed on")
+}
+
+func TestMutedMultiStageStopsWhenGroupIsEmpty(t *testing.T) {
+	// Nothing was muted, so an empty group is just an empty group and the
+	// remaining stages are skipped as usual.
+	var reached bool
+	stage := MutedMultiStage{
+		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
+			return ctx, nil, nil
+		}),
+		StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
+			reached = true
+			return ctx, alerts, nil
+		}),
+	}
+
+	_, alerts, err := stage.Exec(context.Background(), promslog.NewNopLogger(), alert.New(model.Alert{}, time.Time{}, false))
+	require.NoError(t, err)
+	require.Empty(t, alerts)
+	require.False(t, reached, "MutedMultiStage should stop when nothing was muted")
+}
+
+func TestRetryStageSkipsMutedGroup(t *testing.T) {
+	var called bool
+	i := Integration{
+		notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
+			called = true
+			return Success()
+		}),
+		rs: sendResolved(true),
+	}
+	reg := prometheus.NewRegistry()
+	metrics := NewMetrics(reg, featurecontrol.NoopFlags{})
+	r := NewRetryStage(i, "", metrics, eventrecorder.NopRecorder())
+
+	// The group reaches this stage with no alerts because they were all muted.
+	// Nothing is delivered, and the attempt is not counted as a notification.
+	resctx, res, err := r.Exec(context.Background(), promslog.NewNopLogger())
+	require.NoError(t, err)
+	require.Empty(t, res)
+	require.NotNil(t, resctx)
+	require.False(t, called, "the notifier should not be called for a muted group")
+	require.Zero(t, prom_testutil.CollectAndCount(metrics.numNotifications))
+}
+
 func TestRoutingStage(t *testing.T) {
 	var (
-		alerts1 = []*types.Alert{{}}
-		alerts2 = []*types.Alert{{}, {}}
+		alerts1 = []*alert.Alert{alert.New(model.Alert{}, time.Time{}, false)}
+		alerts2 = []*alert.Alert{
+			alert.New(model.Alert{}, time.Time{}, false),
+			alert.New(model.Alert{}, time.Time{}, false),
+		}
 	)
 
 	stage := RoutingStage{
-		"name": StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*types.Alert) (context.Context, []*types.Alert, error) {
+		"name": StageFunc(func(ctx context.Context, l *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
 			if !reflect.DeepEqual(alerts, alerts1) {
 				t.Fatal("Input not equal to input of RoutingStage")
 			}
@@ -417,26 +513,28 @@ func TestRoutingStage(t *testing.T) {
 
 func TestRetryStageWithError(t *testing.T) {
 	fail, retry := true, true
-	sent := []*types.Alert{}
+	sent := []*alert.Alert{}
 	i := Integration{
-		notifier: notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+		notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 			if fail {
 				fail = false
-				return retry, errors.New("fail to deliver notification")
+				err := errors.New("fail to deliver notification")
+				if retry {
+					return Retry(0, err, DefaultReason)
+				}
+				return Unrecoverable(err, DefaultReason)
 			}
 			sent = append(sent, alerts...)
-			return false, nil
+			return Success()
 		}),
 		rs: sendResolved(false),
 	}
 	r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(time.Hour),
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			EndsAt: time.Now().Add(time.Hour),
+		}, time.Time{}, false),
 	}
 
 	ctx := context.Background()
@@ -460,36 +558,28 @@ func TestRetryStageWithError(t *testing.T) {
 
 func TestRetryStageWithErrorCode(t *testing.T) {
 	testcases := map[string]struct {
-		isNewErrorWithReason bool
-		reason               Reason
-		reasonlabel          string
-		expectedCount        int
+		reason        Reason
+		reasonlabel   string
+		expectedCount int
 	}{
-		"for clientError":     {isNewErrorWithReason: true, reason: ClientErrorReason, reasonlabel: ClientErrorReason.String(), expectedCount: 1},
-		"for serverError":     {isNewErrorWithReason: true, reason: ServerErrorReason, reasonlabel: ServerErrorReason.String(), expectedCount: 1},
-		"for unexpected code": {isNewErrorWithReason: false, reason: DefaultReason, reasonlabel: DefaultReason.String(), expectedCount: 1},
+		"for clientError":     {reason: ClientErrorReason, reasonlabel: ClientErrorReason.String(), expectedCount: 1},
+		"for serverError":     {reason: ServerErrorReason, reasonlabel: ServerErrorReason.String(), expectedCount: 1},
+		"for unexpected code": {reason: DefaultReason, reasonlabel: DefaultReason.String(), expectedCount: 1},
 	}
 	for _, testData := range testcases {
-		retry := false
-		testData := testData
 		i := Integration{
 			name: "test",
-			notifier: notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
-				if !testData.isNewErrorWithReason {
-					return retry, errors.New("fail to deliver notification")
-				}
-				return retry, NewErrorWithReason(testData.reason, errors.New("fail to deliver notification"))
+			notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
+				return Unrecoverable(errors.New("fail to deliver notification"), testData.reason)
 			}),
 			rs: sendResolved(false),
 		}
 		r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
 
-		alerts := []*types.Alert{
-			{
-				Alert: model.Alert{
-					EndsAt: time.Now().Add(time.Hour),
-				},
-			},
+		alerts := []*alert.Alert{
+			alert.New(model.Alert{
+				EndsAt: time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 		}
 
 		ctx := context.Background()
@@ -507,61 +597,67 @@ func TestRetryStageWithErrorCode(t *testing.T) {
 }
 
 func TestRetryStageWithContextCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	t.Parallel()
 
-	i := Integration{
-		name: "test",
-		notifier: notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
-			cancel()
-			return true, errors.New("request failed: context canceled")
-		}),
-		rs: sendResolved(false),
+	for _, tc := range []struct {
+		reason, expectedReason Reason
+		errMsg                 string
+	}{
+		{DefaultReason, ContextCanceledReason, "notify retry canceled after 1 attempts: context canceled"},
+		{RequestErrorReason, RequestErrorReason, "notify retry canceled after 1 attempts: request failed: context canceled"},
+	} {
+		t.Run(tc.reason.String(), func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			i := Integration{
+				name: "test",
+				notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
+					cancel()
+					return Retry(0, errors.New("request failed: context canceled"), tc.reason)
+				}),
+				rs: sendResolved(false),
+			}
+			r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
+			alerts := []*alert.Alert{
+				alert.New(model.Alert{EndsAt: time.Now().Add(time.Hour)}, time.Time{}, false),
+			}
+			ctx = WithFiringAlerts(ctx, []uint64{0})
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			// Notify with a non-recoverable error.
+			resctx, _, err := r.Exec(ctx, logger, alerts...)
+			require.ErrorContains(t, err, tc.errMsg)
+			require.NotNil(t, resctx)
+			require.Equal(t, 1.0, prom_testutil.ToFloat64(r.metrics.numTotalFailedNotifications.WithLabelValues(i.Name(), tc.expectedReason.String())))
+			var entry map[string]any
+			require.NoError(t, json.NewDecoder(&logs).Decode(&entry))
+			require.Equal(t, "DEBUG", entry["level"])
+			require.Equal(t, tc.expectedReason.String(), entry["reason"])
+		})
 	}
-	r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
-
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(time.Hour),
-			},
-		},
-	}
-
-	ctx = WithFiringAlerts(ctx, []uint64{0})
-
-	// Notify with a non-recoverable error.
-	resctx, _, err := r.Exec(ctx, promslog.NewNopLogger(), alerts...)
-	counter := r.metrics.numTotalFailedNotifications
-
-	require.Equal(t, 1, int(prom_testutil.ToFloat64(counter.WithLabelValues(r.integration.Name(), ContextCanceledReason.String()))))
-	require.Contains(t, err.Error(), "notify retry canceled after 1 attempts: context canceled")
-
-	require.Error(t, err)
-	require.NotNil(t, resctx)
 }
 
 func TestRetryStageNoResolved(t *testing.T) {
-	sent := []*types.Alert{}
+	sent := []*alert.Alert{}
 	i := Integration{
-		notifier: notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+		notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 			sent = append(sent, alerts...)
-			return false, nil
+			return Success()
 		}),
 		rs: sendResolved(false),
 	}
 	r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(-time.Hour),
-			},
-		},
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(time.Hour),
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			EndsAt: time.Now().Add(-time.Hour),
+		}, time.Time{}, false),
+		alert.New(model.Alert{
+			EndsAt: time.Now().Add(time.Hour),
+		}, time.Time{}, false),
 	}
 
 	ctx := context.Background()
@@ -576,7 +672,7 @@ func TestRetryStageNoResolved(t *testing.T) {
 	resctx, res, err = r.Exec(ctx, promslog.NewNopLogger(), alerts...)
 	require.NoError(t, err)
 	require.Equal(t, alerts, res)
-	require.Equal(t, []*types.Alert{alerts[1]}, sent)
+	require.Equal(t, []*alert.Alert{alerts[1]}, sent)
 	require.NotNil(t, resctx)
 
 	// All alerts are resolved.
@@ -587,32 +683,89 @@ func TestRetryStageNoResolved(t *testing.T) {
 	resctx, res, err = r.Exec(ctx, promslog.NewNopLogger(), alerts...)
 	require.NoError(t, err)
 	require.Equal(t, alerts, res)
-	require.Equal(t, []*types.Alert{}, sent)
+	require.Equal(t, []*alert.Alert{}, sent)
 	require.NotNil(t, resctx)
 }
 
+func TestRetryStageNotificationEventUsesDedupAlertState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	recorder := eventrecorder.NewRecorderFromConfig(eventrecorder.Config{
+		FileOutputs: []eventrecorder.FileOutputConfig{{Name: "test", Path: path}},
+	}, "test", promslog.NewNopLogger(), nil)
+	t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+	firing := alert.New(model.Alert{
+		Labels: model.LabelSet{"alertname": "Firing", "instance": "api-1"}, StartsAt: time.Now(), EndsAt: time.Now().Add(time.Hour),
+	}, time.Time{}, false)
+	resolved := alert.New(model.Alert{
+		Labels: model.LabelSet{"alertname": "Resolved", "instance": "api-2"}, StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(-time.Minute),
+	}, time.Time{}, false)
+	muted := alert.New(model.Alert{
+		Labels: model.LabelSet{"alertname": "Muted", "instance": "api-3"}, StartsAt: time.Now(), EndsAt: time.Now().Add(time.Hour),
+	}, time.Time{}, false)
+	var sent []*alert.Alert
+	integration := NewIntegration(notifierFunc(func(_ context.Context, alerts ...*alert.Alert) NotifyVerdict {
+		sent = append(sent, alerts...)
+		firing.EndsAt = time.Now().Add(-time.Minute)
+		return Success()
+	}), sendResolved(false), "webhook", 2, "test")
+	dedup := NewDedupStage(&integration, &testNflog{}, &nflogpb.Receiver{})
+	stage := NewRetryStage(integration, "test", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), recorder)
+	ctx := eventrecorder.WithEventRecording(context.Background())
+	ctx = WithGroupKey(ctx, "group")
+	ctx = WithRepeatInterval(ctx, time.Hour)
+	ctx = withMutedAlertDetails(ctx, []*alert.Alert{muted})
+	ctx, alerts, err := dedup.Exec(ctx, promslog.NewNopLogger(), firing, resolved)
+	require.NoError(t, err)
+
+	_, alerts, err = stage.Exec(ctx, promslog.NewNopLogger(), alerts...)
+	require.NoError(t, err)
+	require.Equal(t, []*alert.Alert{firing, resolved}, alerts)
+	require.Equal(t, []*alert.Alert{firing}, sent)
+	require.True(t, firing.Resolved())
+	require.NoError(t, recorder.Close())
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var recorded eventsv2.Event
+	require.NoError(t, protojson.Unmarshal([]byte(strings.TrimSpace(string(data))), &recorded))
+	notification := recorded.GetData().GetNotification()
+	require.Len(t, notification.Alerts, 3)
+	require.Len(t, notification.FiringAlerts, 1)
+	require.Len(t, notification.ResolvedAlerts, 1)
+	require.Len(t, notification.MutedAlerts, 1)
+	require.Equal(t, uint64(firing.Fingerprint()), notification.Alerts[0].Fingerprint)
+	require.Equal(t, uint64(resolved.Fingerprint()), notification.Alerts[1].Fingerprint)
+	require.Equal(t, uint64(muted.Fingerprint()), notification.Alerts[2].Fingerprint)
+	require.NotNil(t, notification.Alerts[0].Details)
+	require.NotNil(t, notification.Alerts[1].Details)
+	require.NotNil(t, notification.Alerts[2].Details)
+	require.Equal(t, "api-3", notification.Alerts[2].Details.Labels["instance"])
+	require.Equal(t, uint64(firing.Fingerprint()), notification.FiringAlerts[0].Fingerprint)
+	require.Equal(t, uint64(resolved.Fingerprint()), notification.ResolvedAlerts[0].Fingerprint)
+	require.Equal(t, uint64(muted.Fingerprint()), notification.MutedAlerts[0].Fingerprint)
+	require.Nil(t, notification.FiringAlerts[0].Details)
+	require.Nil(t, notification.ResolvedAlerts[0].Details)
+	require.Nil(t, notification.MutedAlerts[0].Details)
+}
+
 func TestRetryStageSendResolved(t *testing.T) {
-	sent := []*types.Alert{}
+	sent := []*alert.Alert{}
 	i := Integration{
-		notifier: notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+		notifier: notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 			sent = append(sent, alerts...)
-			return false, nil
+			return Success()
 		}),
 		rs: sendResolved(true),
 	}
 	r := NewRetryStage(i, "", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(-time.Hour),
-			},
-		},
-		{
-			Alert: model.Alert{
-				EndsAt: time.Now().Add(time.Hour),
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			EndsAt: time.Now().Add(-time.Hour),
+		}, time.Time{}, false),
+		alert.New(model.Alert{
+			EndsAt: time.Now().Add(time.Hour),
+		}, time.Time{}, false),
 	}
 
 	ctx := context.Background()
@@ -641,8 +794,13 @@ func TestSetNotifiesStage(t *testing.T) {
 	s := &SetNotifiesStage{
 		recv:  &nflogpb.Receiver{GroupName: "test"},
 		nflog: tnflog,
+		ff:    featurecontrol.NoopFlags{},
 	}
-	alerts := []*types.Alert{{}, {}, {}}
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{}, time.Time{}, false),
+		alert.New(model.Alert{}, time.Time{}, false),
+		alert.New(model.Alert{}, time.Time{}, false),
+	}
 	ctx := context.Background()
 
 	resctx, res, err := s.Exec(ctx, promslog.NewNopLogger(), alerts...)
@@ -667,11 +825,12 @@ func TestSetNotifiesStage(t *testing.T) {
 	ctx = WithResolvedAlerts(ctx, []uint64{})
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	tnflog.logFunc = func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+	tnflog.logFunc = func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
 		require.Equal(t, s.recv, r)
 		require.Equal(t, "1", gkey)
 		require.Equal(t, []uint64{0, 1, 2}, firingAlerts)
 		require.Equal(t, []uint64{}, resolvedAlerts)
+		require.Nil(t, mutedAlerts)
 		require.Equal(t, 2*time.Hour, expiry)
 		return nil
 	}
@@ -683,11 +842,12 @@ func TestSetNotifiesStage(t *testing.T) {
 	ctx = WithFiringAlerts(ctx, []uint64{})
 	ctx = WithResolvedAlerts(ctx, []uint64{0, 1, 2})
 
-	tnflog.logFunc = func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+	tnflog.logFunc = func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
 		require.Equal(t, s.recv, r)
 		require.Equal(t, "1", gkey)
 		require.Equal(t, []uint64{}, firingAlerts)
 		require.Equal(t, []uint64{0, 1, 2}, resolvedAlerts)
+		require.Nil(t, mutedAlerts)
 		require.Equal(t, 2*time.Hour, expiry)
 		return nil
 	}
@@ -697,12 +857,143 @@ func TestSetNotifiesStage(t *testing.T) {
 	require.NotNil(t, resctx)
 }
 
+func TestSetNotifiesStageRecordsMutedAlerts(t *testing.T) {
+	tests := []struct {
+		name  string
+		ff    featurecontrol.Flagger
+		muted []uint64
+	}{{
+		name:  "flag disabled",
+		ff:    featurecontrol.NoopFlags{},
+		muted: nil,
+	}, {
+		name:  "flag enabled",
+		ff:    mutedAlertsFlags{},
+		muted: []uint64{3, 7, 9},
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var logged []uint64
+			tnflog := &testNflog{
+				logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+					logged = mutedAlerts
+					return nil
+				},
+			}
+			s := NewSetNotifiesStage(tnflog, &nflogpb.Receiver{GroupName: "test"}, test.ff)
+
+			ctx := context.Background()
+			ctx = WithGroupKey(ctx, "1")
+			ctx = WithFiringAlerts(ctx, []uint64{0})
+			ctx = WithResolvedAlerts(ctx, []uint64{})
+			ctx = WithRepeatInterval(ctx, time.Hour)
+			// Deliberately out of order, so the sorting is observable.
+			ctx = WithMutedAlerts(ctx, alertHashSet(9, 3, 7))
+
+			_, _, err := s.Exec(ctx, promslog.NewNopLogger(), alert.New(model.Alert{}, time.Time{}, false))
+			require.NoError(t, err)
+			require.Equal(t, test.muted, logged)
+		})
+	}
+}
+
+// TestMutedGroupIsRecordedInNflog exercises the receiver stages the way
+// createReceiverStage assembles them, for a group in which every alert was
+// muted. The muteAllStage helper stands in for the real mute stages, which
+// sit in the outer pipeline rather than in the receiver chain; it empties the
+// group the same way a silence matching all of its alerts does.
+//
+// The two cases are the two chains PipelineBuilder assembles. Either way the
+// group is not delivered, because nothing is left to send. What differs is
+// whether the group leaves a trace: with the feature enabled the chain runs to
+// the end and the notification log records which alerts were muted, and with
+// it disabled the chain stops at the mute stage and the log is not written at
+// all, as it was before the feature existed.
+func TestMutedGroupIsRecordedInNflog(t *testing.T) {
+	tests := []struct {
+		name string
+		ff   featurecontrol.Flagger
+		// newStage builds the chain PipelineBuilder builds for this flag.
+		newStage func(stages []Stage) Stage
+		// logged is whether the chain reaches SetNotifiesStage at all.
+		logged bool
+	}{{
+		name:     "flag enabled",
+		ff:       mutedAlertsFlags{},
+		newStage: func(stages []Stage) Stage { return MutedMultiStage(stages) },
+		logged:   true,
+	}, {
+		name:     "flag disabled",
+		ff:       featurecontrol.NoopFlags{},
+		newStage: func(stages []Stage) Stage { return MultiStage(stages) },
+		logged:   false,
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var (
+				logged   bool
+				muted    []uint64
+				notified bool
+			)
+
+			// The group has not been notified about before, so the dedup stage
+			// starts from an empty notification log.
+			tnflog := &testNflog{
+				qerr: nflog.ErrNotFound,
+				logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+					logged = true
+					muted = mutedAlerts
+					return nil
+				},
+			}
+
+			recv := &nflogpb.Receiver{GroupName: "test"}
+			integration := NewIntegration(
+				notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
+					notified = true
+					return Success()
+				}),
+				sendResolved(true), "test", 0, "test-receiver",
+			)
+
+			// The mute stage drops the alert before the dedup stage sees it, so
+			// it reaches the rest of the chain only as a hash in the context.
+			alrt := alert.New(model.Alert{Labels: model.LabelSet{"alertname": "muted"}}, time.Time{}, false)
+			stage := test.newStage([]Stage{
+				muteAllStage{},
+				NewDedupStage(&integration, tnflog, recv),
+				NewRetryStage(integration, "test", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder()),
+				NewSetNotifiesStage(tnflog, recv, test.ff),
+			})
+
+			ctx := context.Background()
+			ctx = WithGroupKey(ctx, "testkey")
+			ctx = WithRepeatInterval(ctx, time.Hour)
+
+			_, res, err := stage.Exec(ctx, promslog.NewNopLogger(), alrt)
+			require.NoError(t, err)
+			require.Empty(t, res)
+			require.False(t, notified, "a fully muted group should not be delivered")
+
+			// Whether the log is written at all is what separates the two
+			// chains. An entry carrying an empty muted list would not be the
+			// same thing, so assert the call, not just its contents.
+			require.Equal(t, test.logged, logged, "notification log written")
+			if test.logged {
+				require.Equal(t, []uint64{hashAlert(alrt)}, muted)
+			}
+		})
+	}
+}
+
 func TestReceiverData_PreservationWhenNotifierDoesNotUpdate(t *testing.T) {
 	var storedData *nflog.Store
 	callCount := 0
 
 	tnflog := &testNflog{
-		logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+		logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
 			storedData = receiverData
 			return nil
 		},
@@ -713,7 +1004,7 @@ func TestReceiverData_PreservationWhenNotifierDoesNotUpdate(t *testing.T) {
 	recv := &nflogpb.Receiver{GroupName: "test"}
 	dedupStage := NewDedupStage(sendResolved(true), tnflog, recv)
 
-	notifier := notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+	notifier := notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 		callCount++
 
 		if callCount == 1 {
@@ -721,27 +1012,25 @@ func TestReceiverData_PreservationWhenNotifierDoesNotUpdate(t *testing.T) {
 			if store, ok := NflogStore(ctx); ok {
 				store.SetStr("threadTs", "1234.5678")
 			}
-			return false, nil
+			return Success()
 		}
 		// Second call - notifier doesn't update ReceiverData
 		// Does NOT call StoreStr - just returns success
-		return false, nil
+		return Success()
 	})
 
 	integration := NewIntegration(notifier, sendResolved(true), "test", 0, "test-receiver")
 	retryStage := NewRetryStage(integration, "test", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
-	setNotifiesStage := NewSetNotifiesStage(tnflog, recv)
+	setNotifiesStage := NewSetNotifiesStage(tnflog, recv, featurecontrol.NoopFlags{})
 
 	ctx := context.Background()
 	ctx = WithGroupKey(ctx, "testkey")
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "test"},
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{"alertname": "test"},
+		}, time.Time{}, false),
 	}
 
 	// First notification
@@ -828,12 +1117,10 @@ func TestDedupStageExtractsReceiverData_DataPresent(t *testing.T) {
 	ctx = WithGroupKey(ctx, "key")
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "test"},
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{"alertname": "test"},
+		}, time.Time{}, false),
 	}
 
 	resCtx, _, err := stage.Exec(ctx, promslog.NewNopLogger(), alerts...)
@@ -870,12 +1157,10 @@ func TestDedupStageExtractsReceiverData_NilReceiverData(t *testing.T) {
 	ctx = WithGroupKey(ctx, "key")
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "test"},
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{"alertname": "test"},
+		}, time.Time{}, false),
 	}
 
 	resCtx, _, err := stage.Exec(ctx, promslog.NewNopLogger(), alerts...)
@@ -897,12 +1182,10 @@ func TestDedupStageExtractsReceiverData_NoEntry(t *testing.T) {
 	ctx = WithGroupKey(ctx, "key")
 	ctx = WithRepeatInterval(ctx, time.Hour)
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "test"},
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{"alertname": "test"},
+		}, time.Time{}, false),
 	}
 
 	resCtx, _, err := stage.Exec(ctx, promslog.NewNopLogger(), alerts...)
@@ -919,7 +1202,7 @@ func TestNflogStore_NoLeakBetweenNotificationSequences(t *testing.T) {
 	var capturedStoreValues []map[string]string
 
 	tnflog := &testNflog{
-		logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
+		logFunc: func(r *nflogpb.Receiver, gkey string, firingAlerts, resolvedAlerts, mutedAlerts []uint64, receiverData *nflog.Store, expiry time.Duration) error {
 			storedData = receiverData
 			return nil
 		},
@@ -928,7 +1211,7 @@ func TestNflogStore_NoLeakBetweenNotificationSequences(t *testing.T) {
 	recv := &nflogpb.Receiver{GroupName: "test"}
 	dedupStage := NewDedupStage(sendResolved(true), tnflog, recv)
 
-	notifier := notifierFunc(func(ctx context.Context, alerts ...*types.Alert) (bool, error) {
+	notifier := notifierFunc(func(ctx context.Context, alerts ...*alert.Alert) NotifyVerdict {
 		callCount++
 		store, ok := NflogStore(ctx)
 		require.True(t, ok, "Store should be available in context")
@@ -940,20 +1223,18 @@ func TestNflogStore_NoLeakBetweenNotificationSequences(t *testing.T) {
 		capturedStoreValues = append(capturedStoreValues, storeSnapshot)
 
 		store.SetStr("session_data", fmt.Sprintf("session_%d", callCount))
-		return false, nil
+		return Success()
 	})
 
 	integration := NewIntegration(notifier, sendResolved(true), "test", 0, "test-receiver")
 	retryStage := NewRetryStage(integration, "test", NewMetrics(prometheus.NewRegistry(), featurecontrol.NoopFlags{}), eventrecorder.NopRecorder())
-	setNotifiesStage := NewSetNotifiesStage(tnflog, recv)
+	setNotifiesStage := NewSetNotifiesStage(tnflog, recv, featurecontrol.NoopFlags{})
 
-	alerts := []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "test"},
-				EndsAt: time.Now().Add(time.Hour),
-			},
-		},
+	alerts := []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{"alertname": "test"},
+			EndsAt: time.Now().Add(time.Hour),
+		}, time.Time{}, false),
 	}
 
 	// Scenario 1: First notification ever (no previous nflog entry)
@@ -1021,12 +1302,10 @@ func TestNflogStore_NoLeakBetweenNotificationSequences(t *testing.T) {
 }
 
 func BenchmarkHashAlert(b *testing.B) {
-	alert := &types.Alert{
-		Alert: model.Alert{
-			Labels: model.LabelSet{"foo": "the_first_value", "bar": "the_second_value", "another": "value"},
-		},
-	}
+	alrt := alert.New(model.Alert{
+		Labels: model.LabelSet{"foo": "the_first_value", "bar": "the_second_value", "another": "value"},
+	}, time.Time{}, false)
 	for b.Loop() {
-		hashAlert(alert)
+		hashAlert(alrt)
 	}
 }

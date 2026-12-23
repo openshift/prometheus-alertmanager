@@ -31,22 +31,14 @@ import (
 
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
 
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/notify/test"
 	"github.com/prometheus/alertmanager/template"
-	"github.com/prometheus/alertmanager/types"
 )
 
 func jiraStringDescription(v string) *jiraDescription {
-	return &jiraDescription{StringDescription: stringPtr(v)}
-}
-
-func stringPtr(v string) *string {
-	return &v
-}
-
-func boolPtr(v bool) *bool {
-	return &v
+	return &jiraDescription{StringDescription: new(v)}
 }
 
 func TestJiraRetry(t *testing.T) {
@@ -172,16 +164,14 @@ func TestSearchExistingIssue(t *testing.T) {
 			tc.cfg.APIURL = &amcommoncfg.URL{URL: u}
 			tc.cfg.HTTPConfig = &commoncfg.HTTPClientConfig{}
 
-			as := []*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"project": "PROJ",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			as := []*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"project": "PROJ",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			}
 
 			pd, err := New(tc.cfg, test.CreateTmpl(t), promslog.NewNopLogger())
@@ -197,7 +187,7 @@ func TestSearchExistingIssue(t *testing.T) {
 				return tmplText(tmpl), tmplTextErr
 			}
 
-			issue, retry, err := pd.searchExistingIssue(ctx, logger, tc.groupKey, tc.firing, tmplTextFunc)
+			issue, retry, _, err := pd.searchExistingIssue(ctx, logger, tc.groupKey, tc.firing, tmplTextFunc)
 			if tc.expectedErr {
 				require.Error(t, err)
 			} else {
@@ -383,6 +373,22 @@ func TestJiraTemplating(t *testing.T) {
 			expectedFieldValue: "host1.example.com",
 		},
 		{
+			title: "numeric string rendered with toJson stays string",
+			cfg: &JiraConfig{
+				Summary:     JiraFieldConfig{Template: `{{ template "jira.default.summary" . }}`},
+				Description: JiraFieldConfig{Template: `{{ template "jira.default.description" . }}`},
+				Fields: map[string]any{
+					"customfield_14400": map[string]any{
+						"id": `{{ "1234" | toJson }}`,
+					},
+				},
+			},
+			expectedFieldKey: "customfield_14400",
+			expectedFieldValue: map[string]any{
+				"id": "1234",
+			},
+		},
+		{
 			title: "template project",
 			cfg: &JiraConfig{
 				Project:     `{{ .CommonLabels.lbl1 }}`,
@@ -446,25 +452,23 @@ func TestJiraTemplating(t *testing.T) {
 				"hostname": "host1.example.com",
 			})
 
-			ok, err := pd.Notify(ctx, []*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"lbl1":     "val1",
-							"hostname": "host1.example.com",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			verdict := pd.Notify(ctx, []*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"lbl1":     "val1",
+						"hostname": "host1.example.com",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			}...)
 			if tc.errMsg == "" {
-				require.NoError(t, err)
+				require.NoError(t, verdict.Err())
 			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.errMsg)
+				require.Error(t, verdict.Err())
+				require.Contains(t, verdict.Err().Error(), tc.errMsg)
 			}
-			require.Equal(t, tc.retry, ok)
+			require.Equal(t, tc.retry, verdict.ShouldRetry())
 
 			// Verify that custom fields were templated correctly
 			if tc.expectedFieldKey != "" {
@@ -482,7 +486,7 @@ func TestJiraNotify(t *testing.T) {
 		title string
 		cfg   *JiraConfig
 
-		alert *types.Alert
+		alert *alert.Alert
 
 		customFieldAssetFn func(t *testing.T, issue map[string]any)
 		searchResponse     issueSearchResult
@@ -503,24 +507,22 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-						"severity":  "critical",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
+					"severity":  "critical",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{},
 			},
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr("[FIRING:1] test (vm1 critical)"),
+					Summary:     new("[FIRING:1] test (vm1 critical)"),
 					Description: jiraStringDescription("\n\n# Alerts Firing:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n  - severity = critical\n\nAnnotations:\n\nSource: \n\n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "Incident"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -536,11 +538,11 @@ func TestJiraNotify(t *testing.T) {
 			cfg: &JiraConfig{
 				Summary: JiraFieldConfig{
 					Template:     `{{ template "jira.default.summary" . }}`,
-					EnableUpdate: boolPtr(false),
+					EnableUpdate: new(false),
 				},
 				Description: JiraFieldConfig{
 					Template:     `{{ template "jira.default.description" . }}`,
-					EnableUpdate: boolPtr(false),
+					EnableUpdate: new(false),
 				},
 				IssueType:         "{{ .CommonLabels.issue_type }}",
 				Project:           "{{ .CommonLabels.project }}",
@@ -551,25 +553,23 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname":  "test",
-						"instance":   "vm1",
-						"severity":   "critical",
-						"project":    "MONITORING",
-						"issue_type": "MINOR",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname":  "test",
+					"instance":   "vm1",
+					"severity":   "critical",
+					"project":    "MONITORING",
+					"issue_type": "MINOR",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{
 					{
 						Key: "MONITORING-1",
 						Fields: &issueFields{
-							Summary:     stringPtr("Original Summary"),
+							Summary:     new("Original Summary"),
 							Description: jiraStringDescription("Original Description"),
 							Status: &issueStatus{
 								Name: "Open",
@@ -616,26 +616,24 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname":  "test",
-						"instance":   "vm1",
-						"severity":   "critical",
-						"project":    "MONITORING",
-						"issue_type": "MINOR",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname":  "test",
+					"instance":   "vm1",
+					"severity":   "critical",
+					"project":    "MONITORING",
+					"issue_type": "MINOR",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{},
 			},
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr("[FIRING:1] test (vm1 MINOR MONITORING critical)"),
+					Summary:     new("[FIRING:1] test (vm1 MINOR MONITORING critical)"),
 					Description: jiraStringDescription("\n\n# Alerts Firing:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n  - issue_type = MINOR\n  - project = MONITORING\n  - severity = critical\n\nAnnotations:\n\nSource: \n\n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "MINOR"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -673,23 +671,21 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{},
 			},
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr(strings.Repeat("A", maxSummaryLenRunes-1) + "…"),
+					Summary:     new(strings.Repeat("A", maxSummaryLenRunes-1) + "…"),
 					Description: jiraStringDescription("\n\n# Alerts Firing:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n\nAnnotations:\n\nSource: \n\n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "Incident"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -725,16 +721,14 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{
 					{
@@ -755,7 +749,7 @@ func TestJiraNotify(t *testing.T) {
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr("[FIRING:1] test (vm1)"),
+					Summary:     new("[FIRING:1] test (vm1)"),
 					Description: jiraStringDescription("\n\n# Alerts Firing:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n\nAnnotations:\n\nSource: \n\n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "Incident"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -780,16 +774,14 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-					},
-					StartsAt: time.Now().Add(-time.Hour),
-					EndsAt:   time.Now().Add(-time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
 				},
-			},
+				StartsAt: time.Now().Add(-time.Hour),
+				EndsAt:   time.Now().Add(-time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{
 					{
@@ -810,7 +802,7 @@ func TestJiraNotify(t *testing.T) {
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr("[RESOLVED] test (vm1)"),
+					Summary:     new("[RESOLVED] test (vm1)"),
 					Description: jiraStringDescription("\n\n\n# Alerts Resolved:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n\nAnnotations:\n\nSource: \n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "Incident"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -834,16 +826,14 @@ func TestJiraNotify(t *testing.T) {
 				ResolveTransition: "CLOSE",
 				WontFixResolution: "WONTFIX",
 			},
-			alert: &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert: alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
 				},
-			},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false),
 			searchResponse: issueSearchResult{
 				Issues: []issue{
 					{
@@ -864,7 +854,7 @@ func TestJiraNotify(t *testing.T) {
 			issue: issue{
 				Key: "",
 				Fields: &issueFields{
-					Summary:     stringPtr("[FIRING:1] test (vm1)"),
+					Summary:     new("[FIRING:1] test (vm1)"),
 					Description: jiraStringDescription("\n\n# Alerts Firing:\n\nLabels:\n  - alertname = test\n  - instance = vm1\n\nAnnotations:\n\nSource: \n\n\n\n\n"),
 					Issuetype:   &idNameValue{Name: "Incident"},
 					Labels:      []string{"ALERT{6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b}", "alertmanager", "test"},
@@ -1037,12 +1027,12 @@ func TestJiraNotify(t *testing.T) {
 			ctx = notify.WithGroupKey(ctx, "1")
 			ctx = notify.WithGroupLabels(ctx, model.LabelSet{"alertname": "test"})
 
-			_, err = notifier.Notify(ctx, tc.alert)
+			verdict := notifier.Notify(ctx, tc.alert)
 			if tc.errMsg == "" {
-				require.NoError(t, err)
+				require.NoError(t, verdict.Err())
 			} else {
-				require.Error(t, err)
-				require.EqualError(t, err, tc.errMsg)
+				require.Error(t, verdict.Err())
+				require.EqualError(t, verdict.Err(), tc.errMsg)
 			}
 		})
 	}
@@ -1053,180 +1043,156 @@ func TestJiraPriority(t *testing.T) {
 	for _, tc := range []struct {
 		title string
 
-		alerts []*types.Alert
+		alerts []*alert.Alert
 
 		expectedPriority string
 	}{
 		{
 			"empty",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"",
 		},
 		{
 			"critical",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "critical",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "critical",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"High",
 		},
 		{
 			"warning",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "warning",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "warning",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"Medium",
 		},
 		{
 			"info",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "info",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "info",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"Low",
 		},
 		{
 			"critical+warning+info",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "critical",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "critical",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "warning",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "warning",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "info",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "info",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"High",
 		},
 		{
 			"warning+info",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "warning",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "warning",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "info",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "info",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"Medium",
 		},
 		{
 			"critical(resolved)+warning+info",
-			[]*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "critical",
-						},
-						StartsAt: time.Now().Add(-time.Hour),
-						EndsAt:   time.Now().Add(-time.Hour),
+			[]*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "critical",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "warning",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now().Add(-time.Hour),
+					EndsAt:   time.Now().Add(-time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "warning",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"alertname": "test",
-							"instance":  "vm1",
-							"severity":  "info",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"alertname": "test",
+						"instance":  "vm1",
+						"severity":  "info",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			},
 			"Medium",
 		},
@@ -1296,24 +1262,22 @@ func TestPrepareIssueRequestBodyAPIv3DescriptionValidation(t *testing.T) {
 			notifier, err := New(cfg, test.CreateTmpl(t), promslog.NewNopLogger())
 			require.NoError(t, err)
 
-			alert := &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"alertname": "test",
-						"instance":  "vm1",
-						"severity":  "critical",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alrt := alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"alertname": "test",
+					"instance":  "vm1",
+					"severity":  "critical",
 				},
-			}
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false)
 
 			ctx := context.Background()
 			groupID := "1"
 			ctx = notify.WithGroupKey(ctx, groupID)
-			ctx = notify.WithGroupLabels(ctx, alert.Labels)
+			ctx = notify.WithGroupLabels(ctx, alrt.Labels)
 
-			alerts := []*types.Alert{alert}
+			alerts := []*alert.Alert{alrt}
 			logger := notifier.logger.With("group_key", groupID)
 			data := notify.GetTemplateData(ctx, notifier.tmpl, alerts, logger)
 

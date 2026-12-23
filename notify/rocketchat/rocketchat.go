@@ -26,16 +26,15 @@ import (
 
 	commoncfg "github.com/prometheus/common/config"
 
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/template"
-	"github.com/prometheus/alertmanager/types"
 )
 
 const maxTitleLenRunes = 1024
 
 type Notifier struct {
-	conf    *config.RocketchatConfig
+	conf    *RocketchatConfig
 	tmpl    *template.Template
 	logger  *slog.Logger
 	client  *http.Client
@@ -46,32 +45,31 @@ type Notifier struct {
 	postJSONFunc func(ctx context.Context, client *http.Client, url string, body io.Reader) (*http.Response, error)
 }
 
-// PostMessage Payload for postmessage rest API
+// PostMessage.Attachment Payload for postmessage rest API
 //
-// https://rocket.chat/docs/developer-guides/rest-api/chat/postmessage/
+// https://developer.rocket.chat/apidocs/post-message
 type Attachment struct {
-	Title     string                              `json:"title,omitempty"`
-	TitleLink string                              `json:"title_link,omitempty"`
-	Text      string                              `json:"text,omitempty"`
-	ImageURL  string                              `json:"image_url,omitempty"`
-	ThumbURL  string                              `json:"thumb_url,omitempty"`
-	Color     string                              `json:"color,omitempty"`
-	Fields    []config.RocketchatAttachmentField  `json:"fields,omitempty"`
-	Actions   []config.RocketchatAttachmentAction `json:"actions,omitempty"`
+	Title     string                       `json:"title,omitempty"`
+	TitleLink string                       `json:"title_link,omitempty"`
+	Text      string                       `json:"text,omitempty"`
+	ImageURL  string                       `json:"image_url,omitempty"`
+	ThumbURL  string                       `json:"thumb_url,omitempty"`
+	Color     string                       `json:"color,omitempty"`
+	Fields    []RocketchatAttachmentField  `json:"fields,omitempty"`
+	Actions   []RocketchatAttachmentAction `json:"actions,omitempty"`
 }
 
 // PostMessage Payload for postmessage rest API
 //
-// https://rocket.chat/docs/developer-guides/rest-api/chat/postmessage/
+// https://developer.rocket.chat/apidocs/post-message
 type PostMessage struct {
-	Channel     string                              `json:"channel,omitempty"`
-	Text        string                              `json:"text,omitempty"`
-	ParseUrls   bool                                `json:"parseUrls,omitempty"`
-	Alias       string                              `json:"alias,omitempty"`
-	Emoji       string                              `json:"emoji,omitempty"`
-	Avatar      string                              `json:"avatar,omitempty"`
-	Attachments []Attachment                        `json:"attachments,omitempty"`
-	Actions     []config.RocketchatAttachmentAction `json:"actions,omitempty"`
+	Channel     string                       `json:"channel,omitempty"`
+	Text        string                       `json:"text,omitempty"`
+	Alias       string                       `json:"alias,omitempty"`
+	Emoji       string                       `json:"emoji,omitempty"`
+	Avatar      string                       `json:"avatar,omitempty"`
+	Attachments []Attachment                 `json:"attachments,omitempty"`
+	Actions     []RocketchatAttachmentAction `json:"actions,omitempty"`
 }
 
 type rocketchatRoundTripper struct {
@@ -87,7 +85,7 @@ func (t *rocketchatRoundTripper) RoundTrip(req *http.Request) (res *http.Respons
 }
 
 // New returns a new Rocketchat notification handler.
-func New(c *config.RocketchatConfig, t *template.Template, l *slog.Logger, httpOpts ...commoncfg.HTTPClientOption) (*Notifier, error) {
+func New(c *RocketchatConfig, t *template.Template, l *slog.Logger, httpOpts ...commoncfg.HTTPClientOption) (*Notifier, error) {
 	client, err := notify.NewClientWithTracing(*c.HTTPConfig, "rocketchat", httpOpts...)
 	if err != nil {
 		return nil, err
@@ -114,7 +112,7 @@ func New(c *config.RocketchatConfig, t *template.Template, l *slog.Logger, httpO
 	}, nil
 }
 
-func getTokenID(c *config.RocketchatConfig) (string, error) {
+func getTokenID(c *RocketchatConfig) (string, error) {
 	if len(c.TokenIDFile) > 0 {
 		content, err := os.ReadFile(c.TokenIDFile)
 		if err != nil {
@@ -125,7 +123,7 @@ func getTokenID(c *config.RocketchatConfig) (string, error) {
 	return string(*c.TokenID), nil
 }
 
-func getToken(c *config.RocketchatConfig) (string, error) {
+func getToken(c *RocketchatConfig) (string, error) {
 	if len(c.TokenFile) > 0 {
 		content, err := os.ReadFile(c.TokenFile)
 		if err != nil {
@@ -137,12 +135,12 @@ func getToken(c *config.RocketchatConfig) (string, error) {
 }
 
 // Notify implements the Notifier interface.
-func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error) {
+func (n *Notifier) Notify(ctx context.Context, as ...*alert.Alert) notify.NotifyVerdict {
 	var err error
 
 	key, err := notify.ExtractGroupKey(ctx)
 	if err != nil {
-		return false, err
+		return notify.Unrecoverable(err, notify.DefaultReason)
 	}
 	logger := n.logger.With("group_key", key)
 	logger.Debug("extracted group key")
@@ -150,11 +148,11 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 	data := notify.GetTemplateData(ctx, n.tmpl, as, logger)
 	tmplText := notify.TmplText(n.tmpl, data, &err)
 	if err != nil {
-		return false, err
+		return notify.Unrecoverable(err, notify.DefaultReason)
 	}
 	title := tmplText(n.conf.Title)
 	if err != nil {
-		return false, err
+		return notify.Unrecoverable(err, notify.DefaultReason)
 	}
 
 	title, truncated := notify.TruncateInRunes(title, maxTitleLenRunes)
@@ -171,7 +169,7 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 	}
 	numFields := len(n.conf.Fields)
 	if numFields > 0 {
-		fields := make([]config.RocketchatAttachmentField, numFields)
+		fields := make([]RocketchatAttachmentField, numFields)
 		for index, field := range n.conf.Fields {
 			// Check if short was defined for the field otherwise fallback to the global setting
 			var short bool
@@ -182,7 +180,7 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 			}
 
 			// Rebuild the field by executing any templates and setting the new value for short
-			fields[index] = config.RocketchatAttachmentField{
+			fields[index] = RocketchatAttachmentField{
 				Title: tmplText(field.Title),
 				Value: tmplText(field.Value),
 				Short: &short,
@@ -192,9 +190,9 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 	}
 	numActions := len(n.conf.Actions)
 	if numActions > 0 {
-		actions := make([]config.RocketchatAttachmentAction, numActions)
+		actions := make([]RocketchatAttachmentAction, numActions)
 		for index, action := range n.conf.Actions {
-			actions[index] = config.RocketchatAttachmentAction{
+			actions[index] = RocketchatAttachmentAction{
 				Type: "button", // Only button type is supported
 				Text: tmplText(action.Text),
 				URL:  tmplText(action.URL),
@@ -209,19 +207,20 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 		Emoji:       tmplText(n.conf.Emoji),
 		Avatar:      tmplText(n.conf.IconURL),
 		Attachments: []Attachment{*att},
+		Text:        tmplText(n.conf.MessageText),
 	}
 	if err != nil {
-		return false, err
+		return notify.Unrecoverable(err, notify.DefaultReason)
 	}
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
-		return false, err
+		return notify.Unrecoverable(err, notify.DefaultReason)
 	}
 	url := n.conf.APIURL.JoinPath("api/v1/chat.postMessage").String()
 	resp, err := n.postJSONFunc(ctx, n.client, url, &buf)
 	if err != nil {
-		return true, notify.RedactURL(err)
+		return notify.Retry(0, notify.RedactURL(err), notify.DefaultReason)
 	}
 	defer notify.Drain(resp)
 
@@ -230,17 +229,24 @@ func (n *Notifier) Notify(ctx context.Context, as ...*types.Alert) (bool, error)
 	retry, err := n.retrier.Check(resp.StatusCode, resp.Body)
 	if err != nil {
 		err = fmt.Errorf("channel %q: %w", body.Channel, err)
-		return retry, notify.NewErrorWithReason(notify.GetFailureReasonFromStatusCode(resp.StatusCode), err)
+		reason := notify.GetFailureReasonFromStatusCode(resp.StatusCode)
+		if retry {
+			return notify.Retry(0, err, reason)
+		}
+		return notify.Unrecoverable(err, reason)
 	}
 
 	// Rocketchat web API might return errors with a 200 response code.
 	retry, err = checkResponseError(resp)
 	if err != nil {
 		err = fmt.Errorf("channel %q: %w", body.Channel, err)
-		return retry, notify.NewErrorWithReason(notify.ClientErrorReason, err)
+		if retry {
+			return notify.Retry(0, err, notify.ClientErrorReason)
+		}
+		return notify.Unrecoverable(err, notify.ClientErrorReason)
 	}
 
-	return retry, nil
+	return notify.Success()
 }
 
 // checkResponseError parses out the error message from Rocketchat API response.

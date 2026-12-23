@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/common/version"
 	webflag "github.com/prometheus/exporter-toolkit/web/kingpinflag"
 
+	"github.com/prometheus/alertmanager/api"
 	"github.com/prometheus/alertmanager/app"
 	"github.com/prometheus/alertmanager/cluster"
 	"github.com/prometheus/alertmanager/featurecontrol"
@@ -60,14 +61,27 @@ func run() int {
 		dispatchMaintenanceInterval = kingpin.Flag("dispatch.maintenance-interval", "Interval between maintenance of aggregation groups in the dispatcher.").Default("30s").Duration()
 		dispatchStartDelay          = kingpin.Flag("dispatch.start-delay", "Minimum amount of time to wait before dispatching alerts. This option should be synced with value of --rules.alert.resend-delay on Prometheus.").Default("0s").Duration()
 
-		webConfig      = webflag.AddFlags(kingpin.CommandLine, ":9093")
-		externalURL    = kingpin.Flag("web.external-url", "The URL under which Alertmanager is externally reachable (for example, if Alertmanager is served via a reverse proxy). Used for generating relative and absolute links back to Alertmanager itself. If the URL has a path portion, it will be used to prefix all HTTP endpoints served by Alertmanager. If omitted, relevant URL components will be derived automatically.").String()
-		routePrefix    = kingpin.Flag("web.route-prefix", "Prefix for the internal routes of web endpoints. Defaults to path of --web.external-url.").String()
-		getConcurrency = kingpin.Flag("web.get-concurrency", "Maximum number of GET requests processed concurrently. If negative or zero, the limit is GOMAXPROC or 8, whichever is larger.").Default("0").Int()
-		httpTimeout    = kingpin.Flag("web.timeout", "Timeout for HTTP requests. If negative or zero, no timeout is set.").Default("0").Duration()
+		webConfig                  = webflag.AddFlags(kingpin.CommandLine, ":9093")
+		externalURL                = kingpin.Flag("web.external-url", "The URL under which Alertmanager is externally reachable (for example, if Alertmanager is served via a reverse proxy). Used for generating relative and absolute links back to Alertmanager itself. If the URL has a path portion, it will be used to prefix all HTTP endpoints served by Alertmanager. If omitted, relevant URL components will be derived automatically.").String()
+		routePrefix                = kingpin.Flag("web.route-prefix", "Prefix for the internal routes of web endpoints. Defaults to path of --web.external-url.").String()
+		corsOrigin                 = kingpin.Flag("web.cors.origin", `Regex for CORS origin. It is fully anchored, so it must match the whole origin including scheme and port, and dots must be escaped. Browser pages from matching origins may call the API. Example: 'https?://(domain1|domain2)\.com'. If empty, no CORS headers are sent.`).String()
+		getConcurrency             = kingpin.Flag("web.get-concurrency", "Maximum number of GET requests processed concurrently. If negative or zero, the limit is GOMAXPROC or 8, whichever is larger.").Default("0").Int()
+		httpTimeout                = kingpin.Flag("web.timeout", "Timeout for HTTP requests. If negative or zero, no timeout is set.").Default("0").Duration()
+		connectUnaryConcurrency    = kingpin.Flag("api.connect.unary-concurrency", "[EXPERIMENTAL] Maximum number of Connect unary RPCs processed concurrently. If negative or zero, the limit uses --web.get-concurrency.").Default("0").Int()
+		connectStreamConcurrency   = kingpin.Flag("api.connect.stream-concurrency", "[EXPERIMENTAL] Maximum number of Connect streams processed concurrently. If negative or zero, the limit uses --web.get-concurrency.").Default("0").Int()
+		connectUnaryTimeout        = kingpin.Flag("api.connect.unary-timeout", "[EXPERIMENTAL] Timeout for Connect unary RPCs, including request reads. Zero uses --web.timeout. A negative value disables the Connect unary timeout.").Default("0").Duration()
+		connectStreamIdleTimeout   = kingpin.Flag("api.connect.stream-idle-timeout", "[EXPERIMENTAL] Maximum time between messages on a Connect stream. If zero or negative, no idle timeout is set.").Default("0").Duration()
+		connectStreamLifetime      = kingpin.Flag("api.connect.stream-lifetime", "[EXPERIMENTAL] Maximum lifetime of a Connect stream. If zero or negative, no lifetime limit is set.").Default("0").Duration()
+		connectReadMaxBytes        = kingpin.Flag("api.connect.read-max-bytes", "[EXPERIMENTAL] Maximum size of each incoming Connect protobuf message. If zero or negative, no limit is set.").Default("0").Int()
+		connectSendMaxBytes        = kingpin.Flag("api.connect.send-max-bytes", "[EXPERIMENTAL] Maximum size of each outgoing Connect protobuf message. If zero or negative, no limit is set.").Default("0").Int()
+		connectMaxRequestBodyBytes = kingpin.Flag("api.connect.max-request-body-bytes", "[EXPERIMENTAL] Maximum wire size of a Connect unary request body. If zero or negative, no limit is set.").Default("0").Int64()
 
-		memlimitRatio = kingpin.Flag("auto-gomemlimit.ratio", "The ratio of reserved GOMEMLIMIT memory to the detected maximum container or system memory. The value must be greater than 0 and less than or equal to 1.").
+		memlimitEnable = kingpin.Flag("auto-gomemlimit", "Automatically set GOMEMLIMIT to match Linux container or system memory limit").
+				Default("false").Bool()
+		memlimitRatio = kingpin.Flag("auto-gomemlimit.ratio", "The ratio of reserved GOMEMLIMIT memory to the detected maximum container or system memory.").
 				Default("0.9").Float64()
+		memlimitRefreshInterval = kingpin.Flag("auto-gomemlimit.refresh-interval", "Interval at which to re-detect the container or system memory limit and update GOMEMLIMIT accordingly. Useful when the limit can change at runtime, e.g. with a Vertical Pod Autoscaler. Set to 0 to detect the limit only once at startup. Note that a downward change in the limit can cause a temporary increase in garbage collection activity. Only used when --auto-gomemlimit is set.").
+					Default("0s").Duration()
 
 		clusterBindAddr = kingpin.Flag("cluster.listen-address", "Listen address for cluster. Set to empty string to disable HA mode.").
 				Default(app.DefaultClusterAddr).String()
@@ -108,19 +122,32 @@ func run() int {
 	}
 	compat.InitFromFlags(logger, ff)
 
-	if ff.EnableAutoGOMEMLIMIT() {
+	corsHandler, err := api.NewCORSHandler(*corsOrigin)
+	if err != nil {
+		logger.Error("error parsing --web.cors.origin", "err", err)
+		return 1
+	}
+
+	if *memlimitEnable || ff.EnableAutoGOMEMLIMIT() {
 		if *memlimitRatio <= 0.0 || *memlimitRatio > 1.0 {
 			logger.Error("--auto-gomemlimit.ratio must be greater than 0 and less than or equal to 1.")
 			return 1
 		}
+		if *memlimitRefreshInterval < 0 {
+			logger.Error("--auto-gomemlimit.refresh-interval must not be negative.")
+			return 1
+		}
+
 		if _, err := memlimit.SetGoMemLimitWithOpts(
 			memlimit.WithRatio(*memlimitRatio),
+			memlimit.WithRefreshInterval(*memlimitRefreshInterval),
 			memlimit.WithProvider(
 				memlimit.ApplyFallback(
 					memlimit.FromCgroup,
 					memlimit.FromSystem,
 				),
 			),
+			memlimit.WithLogger(logger.With("component", "automemlimit")),
 		); err != nil {
 			logger.Warn("automemlimit", "msg", "Failed to set GOMEMLIMIT automatically", "err", err)
 		}
@@ -164,11 +191,20 @@ func run() int {
 		DispatchMaintenanceInterval: *dispatchMaintenanceInterval,
 		DispatchStartDelay:          *dispatchStartDelay,
 
-		WebConfig:      webConfig,
-		ExternalURL:    *externalURL,
-		RoutePrefix:    *routePrefix,
-		GetConcurrency: *getConcurrency,
-		HTTPTimeout:    *httpTimeout,
+		WebConfig:                  webConfig,
+		ExternalURL:                *externalURL,
+		RoutePrefix:                *routePrefix,
+		CORSHandler:                corsHandler,
+		GetConcurrency:             *getConcurrency,
+		HTTPTimeout:                *httpTimeout,
+		ConnectUnaryConcurrency:    *connectUnaryConcurrency,
+		ConnectStreamConcurrency:   *connectStreamConcurrency,
+		ConnectUnaryTimeout:        *connectUnaryTimeout,
+		ConnectStreamIdleTimeout:   *connectStreamIdleTimeout,
+		ConnectStreamLifetime:      *connectStreamLifetime,
+		ConnectReadMaxBytes:        *connectReadMaxBytes,
+		ConnectSendMaxBytes:        *connectSendMaxBytes,
+		ConnectMaxRequestBodyBytes: *connectMaxRequestBodyBytes,
 
 		ClusterBindAddr:        *clusterBindAddr,
 		ClusterAdvertiseAddr:   *clusterAdvertiseAddr,

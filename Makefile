@@ -17,6 +17,7 @@ DOCKER_ARCHS ?= amd64 armv7 arm64 ppc64le s390x
 include Makefile.common
 
 FRONTEND_DIR             = $(BIN_DIR)/ui/app
+MANTINE_UI_DIR            = $(BIN_DIR)/ui/mantine-ui
 TEMPLATE_DIR             = $(BIN_DIR)/template
 DOCKER_IMAGE_NAME       ?= alertmanager
 
@@ -24,28 +25,45 @@ STATICCHECK_IGNORE =
 
 .PHONY: build-all
 # Will build both the front-end as well as the back-end
-build-all: assets apiv2 build
+build-all: assets apiv2
+	$(MAKE) build
 
 .PHONY: build
-build: ui-elm common-build
+build: ui-elm ui-mantine common-build
 
 .PHONY: test
-test: ui-elm common-test
+test: ui-elm ui-mantine-test common-test
 
 .PHONY: lint
-lint: ui-elm common-lint
+lint: ui-elm ui-mantine-lint common-lint
 
 .PHONY: assets
-assets: $(FRONTEND_DIR)/src/Data ui-elm template/email.tmpl
+assets: $(FRONTEND_DIR)/src/Data ui-elm ui-mantine-assets template/email.tmpl
 
 .PHONY: assets-tarball
-assets-tarball: ui-elm
+assets-tarball: ui-elm ui-mantine-assets
 	mkdir -p .tarballs
 	tar czf ".tarballs/alertmanager-web-ui-$(file <VERSION).tar.gz" -C ui/app dist
 
 .PHONY: ui-elm
 ui-elm:
 	cd $(FRONTEND_DIR) && $(MAKE) build
+
+.PHONY: ui-mantine-assets
+ui-mantine-assets:
+	cd $(MANTINE_UI_DIR) && $(MAKE) assets
+
+.PHONY: ui-mantine
+ui-mantine:
+	cd $(MANTINE_UI_DIR) && $(MAKE) build
+
+.PHONY: ui-mantine-test
+ui-mantine-test:
+	cd $(MANTINE_UI_DIR) && $(MAKE) test
+
+.PHONY: ui-mantine-lint
+ui-mantine-lint:
+	cd $(MANTINE_UI_DIR) && $(MAKE) lint
 
 $(FRONTEND_DIR)/src/Data: api/v2/openapi.yaml
 	cd $(FRONTEND_DIR) && $(MAKE) src/Data
@@ -69,3 +87,4 @@ clean:
 	- @rm -rf template/email.tmpl \
                   api/v2/models api/v2/restapi api/v2/client
 	- @cd $(FRONTEND_DIR) && $(MAKE) clean
+	- @cd $(MANTINE_UI_DIR) && $(MAKE) clean

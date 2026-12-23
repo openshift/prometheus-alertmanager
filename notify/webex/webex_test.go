@@ -15,10 +15,12 @@ package webex
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,10 +31,9 @@ import (
 
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
 
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/notify/test"
-	"github.com/prometheus/alertmanager/types"
 )
 
 func TestWebexRetry(t *testing.T) {
@@ -40,7 +41,7 @@ func TestWebexRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	notifier, err := New(
-		&config.WebexConfig{
+		&WebexConfig{
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 			APIURL:     &amcommoncfg.URL{URL: testWebhookURL},
 		},
@@ -49,7 +50,8 @@ func TestWebexRetry(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	for statusCode, expected := range test.RetryTests(test.DefaultRetryCodes()) {
+	retryCodes := append(test.DefaultRetryCodes(), http.StatusTooManyRequests)
+	for statusCode, expected := range test.RetryTests(retryCodes) {
 		actual, _ := notifier.retrier.Check(statusCode, nil)
 		require.Equal(t, expected, actual, "error on status %d", statusCode)
 	}
@@ -59,7 +61,7 @@ func TestWebexTemplating(t *testing.T) {
 	tc := []struct {
 		name string
 
-		cfg       *config.WebexConfig
+		cfg       *WebexConfig
 		Message   string
 		expJSON   string
 		commonCfg *commoncfg.HTTPClientConfig
@@ -70,7 +72,7 @@ func TestWebexTemplating(t *testing.T) {
 	}{
 		{
 			name: "with a valid message and a set http_config.authorization, it is formatted as expected",
-			cfg: &config.WebexConfig{
+			cfg: &WebexConfig{
 				Message: `{{ template "webex.default.message" . }}`,
 			},
 			commonCfg: &commoncfg.HTTPClientConfig{
@@ -83,7 +85,7 @@ func TestWebexTemplating(t *testing.T) {
 		},
 		{
 			name: "with message templating errors, it fails.",
-			cfg: &config.WebexConfig{
+			cfg: &WebexConfig{
 				Message: "{{ ",
 			},
 			commonCfg: &commoncfg.HTTPClientConfig{},
@@ -91,7 +93,7 @@ func TestWebexTemplating(t *testing.T) {
 		},
 		{
 			name: "with a valid roomID set, the roomID is used accordingly.",
-			cfg: &config.WebexConfig{
+			cfg: &WebexConfig{
 				RoomID: "my-room-id",
 			},
 			commonCfg: &commoncfg.HTTPClientConfig{},
@@ -100,7 +102,7 @@ func TestWebexTemplating(t *testing.T) {
 		},
 		{
 			name: "with a valid roomID template, the roomID is used accordingly.",
-			cfg: &config.WebexConfig{
+			cfg: &WebexConfig{
 				RoomID: "{{.GroupLabels.webex_room_id}}",
 			},
 			commonCfg: &commoncfg.HTTPClientConfig{},
@@ -132,39 +134,163 @@ func TestWebexTemplating(t *testing.T) {
 			ctx = notify.WithGroupKey(ctx, "1")
 			ctx = notify.WithGroupLabels(ctx, model.LabelSet{"webex_room_id": "group-label-room-id"})
 
-			ok, err := notifierWebex.Notify(ctx, []*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"lbl1": "val1",
-							"lbl3": "val3",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			verdict := notifierWebex.Notify(ctx, []*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"lbl1": "val1",
+						"lbl3": "val3",
 					},
-				},
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"lbl1": "val1",
-							"lbl2": "val2",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"lbl1": "val1",
+						"lbl2": "val2",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			}...)
-
 			if tt.errMsg == "" {
-				require.NoError(t, err)
+				require.NoError(t, verdict.Err())
 				require.Equal(t, tt.expHeader, header.Get("Authorization"))
 				require.JSONEq(t, tt.expJSON, string(out))
 			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tt.errMsg)
+				require.Error(t, verdict.Err())
+				require.Contains(t, verdict.Err().Error(), tt.errMsg)
 			}
 
-			require.Equal(t, tt.retry, ok)
+			require.Equal(t, tt.retry, verdict.ShouldRetry())
 		})
 	}
+}
+
+func TestWebexRetryAfterDelay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	notifier, err := New(
+		&WebexConfig{
+			HTTPConfig: &commoncfg.HTTPClientConfig{},
+			APIURL:     &amcommoncfg.URL{URL: u},
+		},
+		test.CreateTmpl(t),
+		promslog.NewNopLogger(),
+	)
+	require.NoError(t, err)
+
+	ctx := notify.WithGroupKey(context.Background(), "1")
+	alrt := alert.New(model.Alert{
+		Labels:   model.LabelSet{"lbl1": "val1"},
+		StartsAt: time.Now(),
+		EndsAt:   time.Now().Add(time.Hour),
+	}, time.Time{}, false)
+
+	verdict := notifier.Notify(ctx, alrt)
+
+	require.True(t, verdict.ShouldRetry())
+	require.Error(t, verdict.Err())
+	require.Equal(t, 1*time.Second, verdict.Delay())
+}
+
+func TestWebexFailureReason(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		statusCode     int
+		expectedReason notify.Reason
+	}{
+		{
+			name:           "client error",
+			statusCode:     http.StatusBadRequest,
+			expectedReason: notify.ClientErrorReason,
+		},
+		{
+			name:           "server error",
+			statusCode:     http.StatusInternalServerError,
+			expectedReason: notify.ServerErrorReason,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+
+			notifier, err := New(
+				&WebexConfig{
+					HTTPConfig: &commoncfg.HTTPClientConfig{},
+					APIURL:     &amcommoncfg.URL{URL: u},
+				},
+				test.CreateTmpl(t),
+				promslog.NewNopLogger(),
+			)
+			require.NoError(t, err)
+
+			ctx := notify.WithGroupKey(context.Background(), "1")
+			alrt := alert.New(model.Alert{
+				Labels:   model.LabelSet{"lbl1": "val1"},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false)
+
+			verdict := notifier.Notify(ctx, alrt)
+			require.Error(t, verdict.Err())
+			require.Equal(t, tc.expectedReason, verdict.Reason())
+		})
+	}
+}
+
+// TestWebexTruncatesMultiByteMessage sends a message that is over
+// maxMessageSize in bytes while holding fewer runes than that.
+func TestWebexTruncatesMultiByteMessage(t *testing.T) {
+	var out []byte
+	readErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var err error
+		out, err = io.ReadAll(r.Body)
+		readErr <- err
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	notifier, err := New(
+		&WebexConfig{
+			HTTPConfig: &commoncfg.HTTPClientConfig{},
+			APIURL:     &amcommoncfg.URL{URL: u},
+			Message:    "{{ .CommonAnnotations.description }}",
+		},
+		test.CreateTmpl(t),
+		promslog.NewNopLogger(),
+	)
+	require.NoError(t, err)
+
+	// 3720 Cyrillic characters are 7440 bytes, one byte over the limit.
+	description := strings.Repeat("д", 3720)
+	require.Greater(t, len(description), maxMessageSize)
+	require.Less(t, len([]rune(description)), maxMessageSize)
+
+	ctx := notify.WithGroupKey(context.Background(), "1")
+	verdict := notifier.Notify(ctx, alert.New(model.Alert{
+		Labels:      model.LabelSet{"lbl1": "val1"},
+		Annotations: model.LabelSet{"description": model.LabelValue(description)},
+		StartsAt:    time.Now(),
+		EndsAt:      time.Now().Add(time.Hour),
+	}, time.Time{}, false))
+	require.NoError(t, verdict.Err())
+	require.False(t, verdict.ShouldRetry())
+	require.NoError(t, <-readErr)
+
+	var w webhook
+	require.NoError(t, json.Unmarshal(out, &w))
+	require.LessOrEqual(t, len(w.Markdown), maxMessageSize)
+	require.True(t, strings.HasPrefix(description, strings.TrimSuffix(w.Markdown, "…")))
 }
