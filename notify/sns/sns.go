@@ -36,15 +36,14 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	commoncfg "github.com/prometheus/common/config"
 
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/template"
-	"github.com/prometheus/alertmanager/types"
 )
 
 // Notifier implements a Notifier for SNS notifications.
 type Notifier struct {
-	conf    *config.SNSConfig
+	conf    *SNSConfig
 	tmpl    *template.Template
 	logger  *slog.Logger
 	client  aws.HTTPClient
@@ -52,7 +51,7 @@ type Notifier struct {
 }
 
 // New returns a new SNS notification handler.
-func New(c *config.SNSConfig, t *template.Template, l *slog.Logger, httpOpts ...commoncfg.HTTPClientOption) (*Notifier, error) {
+func New(c *SNSConfig, t *template.Template, l *slog.Logger, httpOpts ...commoncfg.HTTPClientOption) (*Notifier, error) {
 	client, err := newSNSHTTPClient(c, httpOpts...)
 	if err != nil {
 		return nil, err
@@ -73,7 +72,7 @@ func New(c *config.SNSConfig, t *template.Template, l *slog.Logger, httpOpts ...
 //
 // AWS_CA_BUNDLE is handled by the aws sdk's resolveCustomCABundle function,
 // so we don't need to handle it manually when building the client.
-func newSNSHTTPClient(c *config.SNSConfig, httpOpts ...commoncfg.HTTPClientOption) (aws.HTTPClient, error) {
+func newSNSHTTPClient(c *SNSConfig, httpOpts ...commoncfg.HTTPClientOption) (aws.HTTPClient, error) {
 	if c.UseAWSHTTPClient || os.Getenv("AWS_CA_BUNDLE") != "" {
 		return newAWSBuildableClient(c)
 	}
@@ -85,7 +84,7 @@ func newSNSHTTPClient(c *config.SNSConfig, httpOpts ...commoncfg.HTTPClientOptio
 // HTTPClientConfig knobs (BasicAuth, OAuth2, FollowRedirects, EnableHTTP2,
 // HTTPHeaders, etc.) are intentionally not propagated: AWS uses sigv4 so
 // auth knobs are irrelevant, and the rest are managed by the SDK itself.
-func newAWSBuildableClient(c *config.SNSConfig) (*awshttp.BuildableClient, error) {
+func newAWSBuildableClient(c *SNSConfig) (*awshttp.BuildableClient, error) {
 	tlsConfig, err := commoncfg.NewTLSConfig(&c.HTTPConfig.TLSConfig)
 	if err != nil {
 		return nil, fmt.Errorf("build SNS TLS config: %w", err)
@@ -100,64 +99,91 @@ func newAWSBuildableClient(c *config.SNSConfig) (*awshttp.BuildableClient, error
 	}), nil
 }
 
-func (n *Notifier) Notify(ctx context.Context, alert ...*types.Alert) (bool, error) {
+// classifyClientError turns a failure to build the SNS client into a retry
+// decision and a failure reason.
+func (n *Notifier) classifyClientError(err error) notify.NotifyVerdict {
+	// V2 error handling is different. We don't have awserr.RequestFailure.
+	// We can check for a generic smithy.APIError to see if it's a service error.
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		// To maintain compatibility with the retrier, we attempt to get an HTTP status code.
+		var respErr *smithyhttp.ResponseError
+		if errors.As(err, &respErr) && respErr.Response != nil {
+			retryable, checkErr := n.retrier.Check(respErr.HTTPStatusCode(), strings.NewReader(apiErr.ErrorMessage()))
+			if retryable {
+				return notify.Retry(0, checkErr, notify.DefaultReason)
+			}
+			return notify.Unrecoverable(checkErr, notify.DefaultReason)
+		}
+		// Fallback if we can't get a status code.
+		return notify.Retry(0, fmt.Errorf("failed to create SNS client: %s: %s", apiErr.ErrorCode(), apiErr.ErrorMessage()), notify.DefaultReason)
+	}
+	return notify.Retry(0, err, notify.DefaultReason)
+}
+
+// classifyPublishError turns a failed Publish into a retry decision and a
+// failure reason.
+func (n *Notifier) classifyPublishError(err error) notify.NotifyVerdict {
+	// V2 error handling uses errors.As to inspect the error chain.
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		var statusCode int
+		var respErr *smithyhttp.ResponseError
+		// Try to extract the HTTP status code for the retrier.
+		if errors.As(err, &respErr) && respErr.Response != nil {
+			statusCode = respErr.HTTPStatusCode()
+		}
+
+		// If we got a status code, use the retrier logic.
+		if statusCode != 0 {
+			retryable, checkErr := n.retrier.Check(statusCode, strings.NewReader(apiErr.ErrorMessage()))
+			reason := notify.GetFailureReasonFromStatusCode(statusCode)
+			if retryable {
+				return notify.Retry(0, checkErr, reason)
+			}
+			return notify.Unrecoverable(checkErr, reason)
+		}
+	}
+	// Fallback for non-API errors or if status code extraction fails.
+	return notify.Retry(0, err, notify.DefaultReason)
+}
+
+func (n *Notifier) Notify(ctx context.Context, alrt ...*alert.Alert) notify.NotifyVerdict {
 	var (
 		tmplErr error
-		data    = notify.GetTemplateData(ctx, n.tmpl, alert, n.logger)
+		data    = notify.GetTemplateData(ctx, n.tmpl, alrt, n.logger)
 		tmpl    = notify.TmplText(n.tmpl, data, &tmplErr)
 	)
 
-	client, err := n.createSNSClient(ctx, tmpl, &tmplErr)
+	// Resolve the API URL from the template.
+	apiURL := tmpl(n.conf.APIUrl)
+	if tmplErr != nil {
+		return notify.Retry(0, fmt.Errorf("execute 'api_url' template: %w", tmplErr), notify.ClientErrorReason)
+	}
+
+	client, err := n.createSNSClient(ctx, apiURL)
 	if err != nil {
-		// V2 error handling is different. We don't have awserr.RequestFailure.
-		// We can check for a generic smithy.APIError to see if it's a service error.
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) {
-			// To maintain compatibility with the retrier, we attempt to get an HTTP status code.
-			var respErr *smithyhttp.ResponseError
-			if errors.As(err, &respErr) && respErr.Response != nil {
-				return n.retrier.Check(respErr.Response.StatusCode, strings.NewReader(apiErr.ErrorMessage()))
-			}
-			// Fallback if we can't get a status code.
-			return true, fmt.Errorf("failed to create SNS client: %s: %s", apiErr.ErrorCode(), apiErr.ErrorMessage())
-		}
-		return true, err
+		return n.classifyClientError(err)
 	}
 
 	publishInput, err := n.createPublishInput(ctx, tmpl, &tmplErr)
 	if err != nil {
-		return true, err
+		reason := notify.DefaultReason
+		if tmplErr != nil {
+			reason = notify.ClientErrorReason
+		}
+		return notify.Retry(0, err, reason)
 	}
 
 	publishOutput, err := client.Publish(ctx, publishInput)
 	if err != nil {
-		// V2 error handling uses errors.As to inspect the error chain.
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) {
-			var statusCode int
-			var respErr *smithyhttp.ResponseError
-			// Try to extract the HTTP status code for the retrier.
-			if errors.As(err, &respErr) && respErr.Response != nil {
-				statusCode = respErr.Response.StatusCode
-			}
-
-			// If we got a status code, use the retrier logic.
-			if statusCode != 0 {
-				retryable, checkErr := n.retrier.Check(statusCode, strings.NewReader(apiErr.ErrorMessage()))
-				reasonErr := notify.NewErrorWithReason(notify.GetFailureReasonFromStatusCode(statusCode), checkErr)
-				return retryable, reasonErr
-			}
-		}
-		// Fallback for non-API errors or if status code extraction fails.
-		return true, err
+		return n.classifyPublishError(err)
 	}
 
 	n.logger.Debug("SNS message successfully published", "message_id", aws.ToString(publishOutput.MessageId), "sequence_number", aws.ToString(publishOutput.SequenceNumber))
 
-	return false, nil
+	return notify.Success()
 }
 
-func (n *Notifier) createSNSClient(ctx context.Context, tmpl func(string) string, tmplErr *error) (*sns.Client, error) {
+func (n *Notifier) createSNSClient(ctx context.Context, tmplApiURL string) (*sns.Client, error) {
 	// Base configuration options that apply to both STS (if used) and the final SNS client.
 	baseCfgOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithHTTPClient(n.client),
@@ -196,13 +222,8 @@ func (n *Notifier) createSNSClient(ctx context.Context, tmpl func(string) string
 		snsCfgOpts = append(snsCfgOpts, awsconfig.WithCredentialsProvider(aws.NewCredentialsCache(stsProvider)))
 	}
 
-	// Resolve the API URL from the template.
-	apiURL := tmpl(n.conf.APIUrl)
-	if *tmplErr != nil {
-		return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'api_url' template: %w", *tmplErr))
-	}
-	if apiURL != "" {
-		snsCfgOpts = append(snsCfgOpts, awsconfig.WithBaseEndpoint(apiURL))
+	if tmplApiURL != "" {
+		snsCfgOpts = append(snsCfgOpts, awsconfig.WithBaseEndpoint(tmplApiURL))
 	}
 
 	// Load the final configuration for the SNS client.
@@ -223,7 +244,7 @@ func (n *Notifier) createPublishInput(ctx context.Context, tmpl func(string) str
 	publishInput := &sns.PublishInput{}
 	messageAttributes := n.createMessageAttributes(tmpl)
 	if *tmplErr != nil {
-		return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'attributes' template: %w", *tmplErr))
+		return nil, fmt.Errorf("execute 'attributes' template: %w", *tmplErr)
 	}
 
 	// Max message size for a message in an SNS publish request is 256KB,
@@ -232,7 +253,7 @@ func (n *Notifier) createPublishInput(ctx context.Context, tmpl func(string) str
 	if n.conf.TopicARN != "" {
 		topicARN := tmpl(n.conf.TopicARN)
 		if *tmplErr != nil {
-			return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'topic_arn' template: %w", *tmplErr))
+			return nil, fmt.Errorf("execute 'topic_arn' template: %w", *tmplErr)
 		}
 		publishInput.TopicArn = aws.String(topicARN)
 		// If we are using a topic ARN, it could be a FIFO topic specified by the topic's suffix ".fifo".
@@ -248,7 +269,7 @@ func (n *Notifier) createPublishInput(ctx context.Context, tmpl func(string) str
 	if n.conf.PhoneNumber != "" {
 		publishInput.PhoneNumber = aws.String(tmpl(n.conf.PhoneNumber))
 		if *tmplErr != nil {
-			return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'phone_number' template: %w", *tmplErr))
+			return nil, fmt.Errorf("execute 'phone_number' template: %w", *tmplErr)
 		}
 		// If we have an SMS message, we need to truncate to 1600 characters/runes.
 		messageSizeLimit = 1600
@@ -256,13 +277,13 @@ func (n *Notifier) createPublishInput(ctx context.Context, tmpl func(string) str
 	if n.conf.TargetARN != "" {
 		publishInput.TargetArn = aws.String(tmpl(n.conf.TargetARN))
 		if *tmplErr != nil {
-			return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'target_arn' template: %w", *tmplErr))
+			return nil, fmt.Errorf("execute 'target_arn' template: %w", *tmplErr)
 		}
 	}
 
 	tmplMessage := tmpl(n.conf.Message)
 	if *tmplErr != nil {
-		return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'message' template: %w", *tmplErr))
+		return nil, fmt.Errorf("execute 'message' template: %w", *tmplErr)
 	}
 	messageToSend, isTrunc, err := validateAndTruncateMessage(tmplMessage, messageSizeLimit)
 	if err != nil {
@@ -279,7 +300,7 @@ func (n *Notifier) createPublishInput(ctx context.Context, tmpl func(string) str
 	if n.conf.Subject != "" {
 		publishInput.Subject = aws.String(tmpl(n.conf.Subject))
 		if *tmplErr != nil {
-			return nil, notify.NewErrorWithReason(notify.ClientErrorReason, fmt.Errorf("execute 'subject' template: %w", *tmplErr))
+			return nil, fmt.Errorf("execute 'subject' template: %w", *tmplErr)
 		}
 	}
 

@@ -110,7 +110,11 @@ global:
   [ slack_app_token_file: <filepath> ]
   [ slack_app_url: <string> ]
 
+  # The default API key to use when talking to the Splunk On-Call API.
+  # It is mutually exclusive with `victorops_api_key_file`.
   [ victorops_api_key: <secret> ]
+  # Reads the default API key to use when talking to the Splunk On-Call API from a file.
+  # It is mutually exclusive with `victorops_api_key`.
   [ victorops_api_key_file: <filepath> ]
   [ victorops_api_url: <string> | default = "https://alert.victorops.com/integrations/generic/20131114/alert/" ]
   [ pagerduty_url: <string> | default = "https://events.pagerduty.com/v2/enqueue" ]
@@ -181,7 +185,7 @@ time_intervals:
 [ event_recorder: <event_recorder_config> ]
 
 # Optional tracing configuration.  Configures distributed tracing for Alertmanager.
-[ traciing: <tracing_config> ]
+[ tracing: <tracing_config> ]
 ```
 
 ## Route-related settings
@@ -190,8 +194,13 @@ Routing-related settings allow configuring how alerts are routed, aggregated, th
 
 ### `<route>`
 
-A route block defines a node in a routing tree and its children. Its optional
-configuration parameters are inherited from its parent node if not set.
+A route block defines a node in a routing tree and its children. Most
+optional configuration parameters (`receiver`, `group_by`, `group_wait`,
+`group_interval`, `repeat_interval`) are inherited from its parent node if
+not set. `labels` are merged from parent to child rather than replaced (see
+below). `mute_time_intervals` and `active_time_intervals` are not inherited
+at all: a route that omits them simply has none, regardless of what the
+parent specifies (see below).
 
 Every alert enters the routing tree at the configured top-level route, which
 must match all alerts (i.e. not have any configured matchers).
@@ -330,6 +339,9 @@ labels:
 # When a route is muted it will not send any notifications, but
 # otherwise acts normally (including ending the route-matching process
 # if the `continue` option is not set.)
+#
+# mute_time_intervals is not inherited from the parent route. If omitted,
+# the route has no mute time intervals, even if the parent specifies some.
 mute_time_intervals:
   [ - <string> ...]
 
@@ -340,6 +352,10 @@ mute_time_intervals:
 # The route will send notifications only when active, but otherwise
 # acts normally (including ending the route-matching process
 # if the `continue` option is not set).
+#
+# active_time_intervals is not inherited from the parent route either. If
+# omitted, the route has no active time intervals restricting it, even if
+# the parent specifies some.
 active_time_intervals:
   [ - <string> ...]
 
@@ -448,6 +464,8 @@ times:
 Days should be specified by name (e.g. 'Sunday'). For convenience, ranges are also accepted
 of the form `<start_day>:<end_day>` and are inclusive on both ends. For example:
 `['monday:wednesday','saturday', 'sunday']`
+The range may also wrap around the end of the week, e.g. `friday:monday` covers Friday, Saturday,
+Sunday, and Monday.
 
 `days_of_month_range`: A list of numerical days in the month. Days begin at 1.
 Negative values are also accepted which begin at the end of the month,
@@ -1309,7 +1327,7 @@ The default `jira.default.description` template only works with V2.
 [ api_type: <string> | default = auto ]
 
 # The project key where issues are created.
-project: <string>
+project: <tmpl_string>
 
 # Issue summary configuration.
 [ summary:
@@ -1337,7 +1355,7 @@ labels:
 [ priority: <tmpl_string> | default = '{{ template "jira.default.priority" . }}' ]
 
 # Type of the issue (e.g. Bug).
-[ issue_type: <string> ]
+[ issue_type: <tmpl_string> ]
 
 # Name of the workflow transition to resolve an issue. The target status must have the category "done".
 # NOTE: The name of the transition can be localized and depends on the language setting of the service account.
@@ -1359,9 +1377,13 @@ fields:
   [ <string>: <jira_field> ... ]
 
 
-# The HTTP client's configuration. You must use this configuration to supply the personal access token (PAT) as part of the HTTP `Authorization` header.
-# For Jira Cloud, use basic_auth with the email address as the username and the PAT as the password.
-# For Jira Data Center, use the 'authorization' field with 'credentials: <PAT value>'.
+# The HTTP client's configuration. Personal access tokens (PAT) are supported
+# via basic_auth (Jira Cloud: email address as the username, PAT as the
+# password) or the 'authorization' field (Jira Data Center: 'credentials:
+# <PAT value>'). OAuth2 client_credentials against an external identity
+# provider is also supported via the standard http_config above; Jira's own
+# OAuth2 requires interactive browser consent and cannot be used for
+# Alertmanager's automated notifications.
 [ http_config: <http_config> | default = global.http_config ]
 ```
 
@@ -1508,8 +1530,8 @@ service_key_file: <filepath>
 # A set of arbitrary key/value pairs that provide further detail about the incident.
 # Nested key/value pairs are accepted when using PagerDuty integration type `Events API v2`.
 [ details: { <string>: <tmpl_string>, ... } | default = {
-  firing:       '{{ .Alerts.Firing | toJSON }}'
-  resolved:     '{{ .Alerts.Resolved | toJSON }}'
+  firing:       '{{ .Alerts.Firing | toJson }}'
+  resolved:     '{{ .Alerts.Resolved | toJson }}'
   num_firing:   '{{ .Alerts.Firing | len }}'
   num_resolved: '{{ .Alerts.Resolved | len }}'
 } ]
@@ -1624,9 +1646,9 @@ Rocketchat notifications are sent via the [Rocketchat REST API](https://develope
 
 ```yaml
 # Whether to notify about resolved alerts.
-[ send_resolved: <boolean> | default = true ]
+[ send_resolved: <boolean> | default = false ]
 [ api_url: <string> | default = global.rocketchat_api_url ]
-[ channel: <tmpl_string> | default = global.rocketchat_api_url ]
+[ channel: <tmpl_string> ]
 
 # The sender token and token_id
 # See https://docs.rocket.chat/use-rocket.chat/user-guides/user-panel/my-account#personal-access-tokens
@@ -1639,16 +1661,20 @@ token_id_file: <filepath>
 
 
 [ color: <tmpl_string | default '{{ if eq .Status "firing" }}red{{ else }}green{{ end }}' ]
-[ emoji <tmpl_string | default = '{{ template "rocketchat.default.emoji" . }}'
-[ icon_url <tmpl_string | default = '{{ template "rocketchat.default.iconurl" . }}'
-[ text <tmpl_string | default = '{{ template "rocketchat.default.text" . }}'
-[ title <tmpl_string | default = '{{ template "rocketchat.default.title" . }}'
-[ title_link <tmpl_string | default = '{{ template "rocketchat.default.titlelink" . }}'
+[ emoji: <tmpl_string | default = '{{ template "rocketchat.default.emoji" . }}' ]
+[ icon_url: <tmpl_string | default = '{{ template "rocketchat.default.iconurl" . }}' ]
+# Top-level message text, shown above the attachment and used in desktop
+# and push notifications. If unset, notifications show only a generic placeholder.
+[ message_text: <tmpl_string> ]
+# The text of the attachment used to display the main notification content.
+[ text: <tmpl_string | default = '{{ template "rocketchat.default.text" . }}' ]
+[ title_link: <tmpl_string | default = '{{ template "rocketchat.default.titlelink" . }}' ]
+[ title: <tmpl_string | default = '{{ template "rocketchat.default.title" . }}' ]
 fields:
   [ <rocketchat_field_config> ... ]
-[ image_url <tmpl_string> ]
-[ thumb_url <tmpl_string> ]
-[ link_names <tmpl_string> ]
+[ image_url: <tmpl_string> ]
+[ thumb_url: <tmpl_string> ]
+[ link_names: <boolean> | default = false ]
 [ short_fields: <boolean> | default = false ]
 actions:
   [ <rocketchat_action_config> ... ]
@@ -1743,6 +1769,12 @@ fields:
 # Enables updating existing Slack messages instead of creating new ones on alert state change.
 # Webhook URLs do not support updates.
 [ update_message: <boolean> | default = false ]
+
+# Posts subsequent notifications for an alert group as replies in the thread of the
+# initial message instead of new channel messages. When combined with update_message,
+# the initial message is updated in place and a reply is also posted to its thread.
+# Webhook URLs do not support threads.
+[ post_updates_to_thread: <boolean> | default = false ]
 ```
 
 #### `<action_config>` (Slack)
@@ -1896,25 +1928,35 @@ attributes:
 
 # The HTTP client's configuration.
 [ http_config: <http_config> | default = global.http_config ]
+
+# The maximum time to wait for a telegram request to complete, before failing the
+# request and allowing it to be retried. The default value of 0s indicates that
+# no timeout should be applied.
+# NOTE: This will have no effect if set higher than the group_interval.
+[ timeout: <duration> | default = 0s ]
 ```
 
 ### `<victorops_config>`
 
-VictorOps notifications are sent out via the [VictorOps API](https://help.victorops.com/knowledge-base/rest-endpoint-integration-guide/)
+Splunk On-Call (formerly VictorOps) notifications are sent through the
+[Splunk On-Call REST endpoint integration](https://help.victorops.com/knowledge-base/rest-endpoint-integration-guide/).
+The `victorops_config` name and related `victorops_*` global fields are retained
+for backward compatibility. Metrics, logs, traces, and validation errors also
+continue to use the VictorOps identifier so existing integrations remain stable.
 
 ```yaml
 # Whether to notify about resolved alerts.
 [ send_resolved: <boolean> | default = true ]
 
-# The API key to use when talking to the VictorOps API.
+# The API key to use when talking to the Splunk On-Call API.
 # It is mutually exclusive with `api_key_file`.
 [ api_key: <secret> | default = global.victorops_api_key ]
 
-# Reads the API key to use when talking to the VictorOps API from a file.
+# Reads the API key to use when talking to the Splunk On-Call API from a file.
 # It is mutually exclusive with `api_key`.
 [ api_key_file: <filepath> | default = global.victorops_api_key_file ]
 
-# The VictorOps API URL.
+# The Splunk On-Call API URL.
 [ api_url: <string> | default = global.victorops_api_url ]
 
 # A key used to map the alert to a team.
@@ -1931,6 +1973,11 @@ routing_key: <tmpl_string>
 
 # The monitoring tool the state message is from.
 [ monitoring_tool: <tmpl_string> | default = '{{ template "victorops.default.monitoring_tool" . }}' ]
+
+# Optional custom fields sent with the notification. The names `routing_key`,
+# `message_type`, `state_message`, `entity_display_name`, `monitoring_tool`,
+# `entity_id`, and `entity_state` are reserved and cannot be used as keys.
+[ custom_fields: { <string>: <tmpl_string>, ... } ]
 
 # The HTTP client's configuration.
 [ http_config: <http_config> | default = global.http_config ]
@@ -2008,6 +2055,12 @@ There is a list of
 [integrations](https://prometheus.io/docs/operating/integrations/#alertmanager-webhook-receiver) with
 this feature.
 
+For an example of using `payload` to send notifications to a service that
+doesn't have a dedicated receiver, such as [Gotify](https://gotify.net), see
+[`examples/webhook/gotify.yml`](https://github.com/prometheus/alertmanager/blob/main/examples/webhook/gotify.yml).
+Another webhook payload example for Microsoft Teams can be
+found in [`examples/webhook`](https://github.com/prometheus/alertmanager/tree/main/examples/webhook).
+
 ### `<incidentio_config>`
 
 incident.io notifications are sent via the [incident.io Alert Sources API](https://api-docs.incident.io/tag/Alert-Sources-V2#operation/Alert%20Sources%20V2_Create).
@@ -2046,6 +2099,10 @@ url_file: <filepath>
 # Timeout is the maximum time allowed to invoke incident.io. Setting this to 0
 # does not impose a timeout.
 [ timeout: <duration> | default = 0s ]
+
+# A set of arbitrary key/value pairs to include with alerts.
+# Values support Go template syntax.
+[ metadata: { <string>: <tmpl_string>, ... } ]
 ```
 
 ### `<wechat_config>`
@@ -2146,7 +2203,13 @@ Event recording is configured under the top-level `event_recorder` key.
 
 Outputs are grouped by type, one list per destination kind (mirroring the
 way receivers group their integrations).  Every recorded event is sent to
-every output across all lists.
+every output across all lists. Every output requires a name, which is used
+with its type as the output identifier in metrics and logs (for example,
+`webhook:primary`). Destination configuration such as paths, URLs, brokers,
+and topics is not included in metric labels. URLs, brokers, and topics are
+also omitted from logs; file paths remain in file-output error logs for
+troubleshooting. Names must be non-empty, valid UTF-8, and unique within each
+output type.
 
 ```yaml
 # JSONL file outputs.
@@ -2166,6 +2229,12 @@ stdout_outputs:
   [ - <stdout_output> ... ]
 ```
 
+Every output uses the schema in `proto/eventrecorder/events/v2/events.proto`.
+Alert labels, alert annotations, group labels, silence annotations, and
+muted-alert labels are encoded as maps. Protobuf consumers must use the Go
+package `github.com/prometheus/alertmanager/eventrecorder/events/v2` or bindings
+generated from that schema.
+
 #### `<file_output>`
 
 Writes each event as a single JSON line to a file.  The file is reopened
@@ -2173,6 +2242,9 @@ when the parent directory observes a rename/remove/create on the target
 path (for compatibility with `logrotate` and similar tools).
 
 ```yaml
+# Name used to identify this output in metrics and logs.
+name: <string>
+
 # Path to the JSONL output file.  Will be created if it does not exist.
 path: <filepath>
 ```
@@ -2188,6 +2260,9 @@ duplicate events after ambiguous failures. With multiple workers, requests
 may complete out of order; set `workers: 1` when request ordering matters.
 
 ```yaml
+# Name used to identify this output in metrics and logs.
+name: <string>
+
 # URL to POST events to.
 url: <secret>
 
@@ -2225,12 +2300,16 @@ url: <secret>
 
 For example, [Cloudflare Pipelines streams](https://developers.cloudflare.com/pipelines/streams/writing-to-streams/)
 accept JSON arrays through their HTTP ingestion endpoints and can be configured
-as a batched webhook output:
+as a batched webhook output. Because the event timestamp field is named
+`@timestamp`, quote it when referencing it from the pipeline SQL. A complete
+fan-out example is available under
+[`doc/examples/cloudflare-pipelines`](https://github.com/prometheus/alertmanager/blob/main/doc/examples/cloudflare-pipelines/README.md).
 
 ```yaml
 event_recorder:
   webhook_outputs:
-  - url: https://<stream-id>.ingest.cloudflare.com
+  - name: pipelines
+    url: https://<stream-id>.ingest.cloudflare.com
     batch: true
     http_config:
       # The token must have the "Workers Pipeline Send" permission when
@@ -2255,6 +2334,9 @@ The target topic must already exist (or the brokers must be configured to
 auto-create topics); Alertmanager does not create it.
 
 ```yaml
+# Name used to identify this output in metrics and logs.
+name: <string>
+
 # Seed broker list (host:port).  At least one entry is required.
 brokers:
   [ - <string> ... ]
@@ -2268,7 +2350,7 @@ topic: <string>
 # On-the-wire encoding for each record value: "json" (protojson) or
 # "protobuf" (binary proto).  JSON is the default for symmetry with the
 # file and webhook outputs; consumers that already use the
-# eventrecorder.proto schema may prefer protobuf for compactness.
+# selected event recorder protobuf schema may prefer protobuf for compactness.
 [ format: <"json" | "protobuf"> | default = "json" ]
 
 # Producer acknowledgement level.  "leader" matches the franz-go default
@@ -2302,4 +2384,7 @@ driver (Docker, Kubernetes, etc.) captures stdout automatically.
 > distinct formats on the same stream that may complicate downstream
 > log parsing.
 
-This output type takes no additional configuration fields.
+```yaml
+# Name used to identify this output in metrics and logs.
+name: <string>
+```

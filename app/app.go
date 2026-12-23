@@ -33,15 +33,12 @@ import (
 	"github.com/prometheus/common/route"
 	"github.com/prometheus/common/version"
 
-	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/api"
 	"github.com/prometheus/alertmanager/cluster"
 	"github.com/prometheus/alertmanager/config"
 	"github.com/prometheus/alertmanager/dispatch"
 	"github.com/prometheus/alertmanager/eventrecorder"
-	"github.com/prometheus/alertmanager/eventrecorder/eventrecorderpb"
 	"github.com/prometheus/alertmanager/httpserver"
-	"github.com/prometheus/alertmanager/marker"
 	"github.com/prometheus/alertmanager/nflog"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/provider/mem"
@@ -107,7 +104,7 @@ type App struct {
 	// Lifecycle dependencies retained for use by Start, Reload, and Stop.
 	coordinator *config.Coordinator
 	tracingMgr  *tracing.Manager
-	server      *http.Server
+	servers     []*http.Server
 	listeners   []net.Listener
 
 	// webReload is the channel exposed by httpserver.Register for the
@@ -169,7 +166,7 @@ type App struct {
 // What remains here is the construction of the long-lived singletons.
 // It is deliberately one straight-line function rather than a chain of
 // helpers: nearly every step depends on locals produced by earlier ones
-// (peer, eventRec, silences, alerts, groupMarker, silencer,
+// (peer, eventRec, silences, alerts, silencer,
 // notificationLog, waitFunc, timeoutFunc, ...), so splitting it up would
 // only force us to thread a wide state struct between helpers or promote
 // those locals to App fields, obscuring the dataflow without simplifying
@@ -265,23 +262,12 @@ func (a *App) setup() error {
 	a.onStop("event recorder", eventRec.Close)
 
 	recordCtx := eventrecorder.WithEventRecording(context.Background())
-	eventRec.RecordEvent(recordCtx, func() *eventrecorderpb.EventData {
-		return &eventrecorderpb.EventData{
-			EventType: &eventrecorderpb.EventData_AlertmanagerStartupEvent{
-				AlertmanagerStartupEvent: &eventrecorderpb.AlertmanagerStartupEvent{
-					Version:      version.Version,
-					BuildContext: version.BuildContext(),
-				},
-			},
-		}
+	eventRec.RecordEvent(recordCtx, func() eventrecorder.EventData {
+		return eventrecorder.NewAlertmanagerStartupEvent(version.Version, version.BuildContext())
 	})
 	a.onStop("shutdown event", func() error {
-		eventRec.RecordEvent(recordCtx, func() *eventrecorderpb.EventData {
-			return &eventrecorderpb.EventData{
-				EventType: &eventrecorderpb.EventData_AlertmanagerShutdownEvent{
-					AlertmanagerShutdownEvent: &eventrecorderpb.AlertmanagerShutdownEvent{},
-				},
-			}
+		eventRec.RecordEvent(recordCtx, func() eventrecorder.EventData {
+			return eventrecorder.NewAlertmanagerShutdownEvent()
 		})
 		return nil
 	})
@@ -317,8 +303,6 @@ func (a *App) setup() error {
 		wg.Wait()
 		return nil
 	})
-
-	groupMarker := marker.NewGroupMarker()
 
 	silenceOpts := silence.Options{
 		SnapshotFile: filepath.Join(opts.DataDir, "silences"),
@@ -382,7 +366,7 @@ func (a *App) setup() error {
 	// the API's GroupFunc closes over the r variable: it is only invoked
 	// once the server is serving, long after r is assigned.
 	var r *reloader
-	groupFn := func(ctx context.Context, routeFilter func(*dispatch.Route) bool, alertFilter func(*alert.Alert, time.Time) bool) (dispatch.AlertGroups, map[model.Fingerprint][]string, error) {
+	groupFn := func(ctx context.Context, routeFilter func(*dispatch.Route) bool, alertFilter dispatch.AlertFilter) (dispatch.AlertGroups, map[model.Fingerprint][]string, error) {
 		return r.groups(ctx, routeFilter, alertFilter)
 	}
 
@@ -395,16 +379,24 @@ func (a *App) setup() error {
 	}
 
 	apih, err := api.New(api.Options{
-		Alerts:          alerts,
-		Silences:        silences,
-		GroupMutedFunc:  groupMarker.Muted,
-		Peer:            clusterPeer,
-		Timeout:         opts.HTTPTimeout,
-		Concurrency:     opts.GetConcurrency,
-		Logger:          logger.With("component", "api"),
-		Registry:        reg,
-		RequestDuration: m.requestDuration,
-		GroupFunc:       groupFn,
+		Alerts:                     alerts,
+		Silences:                   silences,
+		Peer:                       clusterPeer,
+		Timeout:                    opts.HTTPTimeout,
+		Concurrency:                opts.GetConcurrency,
+		ConnectUnaryConcurrency:    opts.ConnectUnaryConcurrency,
+		ConnectStreamConcurrency:   opts.ConnectStreamConcurrency,
+		ConnectUnaryTimeout:        opts.ConnectUnaryTimeout,
+		ConnectStreamIdleTimeout:   opts.ConnectStreamIdleTimeout,
+		ConnectStreamLifetime:      opts.ConnectStreamLifetime,
+		ConnectReadMaxBytes:        opts.ConnectReadMaxBytes,
+		ConnectSendMaxBytes:        opts.ConnectSendMaxBytes,
+		ConnectMaxRequestBodyBytes: opts.ConnectMaxRequestBodyBytes,
+		CORSHandler:                opts.CORSHandler,
+		Logger:                     logger.With("component", "api"),
+		Registry:                   reg,
+		RequestDuration:            m.requestDuration,
+		GroupFunc:                  groupFn,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create API: %w", err)
@@ -477,7 +469,6 @@ func (a *App) setup() error {
 		dispatchStartDelay:          opts.DispatchStartDelay,
 		eventRecorder:               eventRec,
 		externalURL:                 amURL,
-		groupMarker:                 groupMarker,
 		logger:                      logger,
 		metrics:                     m,
 		notificationLog:             notificationLog,
@@ -527,9 +518,28 @@ func (a *App) setup() error {
 
 	mux := apih.Register(router, routePrefix)
 
-	a.server = &http.Server{
-		// Instrument all handlers with tracing.
-		Handler: tracing.Middleware(mux),
+	newServer := func() *http.Server {
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(true)
+		server := &http.Server{
+			// Instrument all handlers with tracing.
+			Handler:           tracing.Middleware(mux),
+			Protocols:         protocols,
+			ReadHeaderTimeout: 10 * time.Second,
+			// Outlast prometheus/common's five-minute client idle timeout so
+			// alert POSTs do not race the server closing an idle connection.
+			IdleTimeout: 6 * time.Minute,
+		}
+		server.RegisterOnShutdown(apih.Shutdown)
+		return server
+	}
+	// TODO: Share one server after upgrading exporter-toolkit to a release that
+	// includes https://github.com/prometheus/exporter-toolkit/pull/454.
+	a.servers = make([]*http.Server, 0, len(a.listeners))
+	for range a.listeners {
+		a.servers = append(a.servers, newServer())
 	}
 
 	return nil

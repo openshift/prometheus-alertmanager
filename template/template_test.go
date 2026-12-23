@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
-	"github.com/prometheus/alertmanager/types"
+	"github.com/prometheus/alertmanager/alert"
 )
 
 func TestPairNames(t *testing.T) {
@@ -110,9 +110,9 @@ func TestAlertsFiring(t *testing.T) {
 		{Status: string(model.AlertResolved)},
 	}
 
-	for _, alert := range alerts.Firing() {
-		if alert.Status != string(model.AlertFiring) {
-			t.Errorf("unexpected status %q", alert.Status)
+	for _, alrt := range alerts.Firing() {
+		if alrt.Status != string(model.AlertFiring) {
+			t.Errorf("unexpected status %q", alrt.Status)
 		}
 	}
 }
@@ -126,9 +126,9 @@ func TestAlertsResolved(t *testing.T) {
 		{Status: string(model.AlertResolved)},
 	}
 
-	for _, alert := range alerts.Resolved() {
-		if alert.Status != string(model.AlertResolved) {
-			t.Errorf("unexpected status %q", alert.Status)
+	for _, alrt := range alerts.Resolved() {
+		if alrt.Status != string(model.AlertResolved) {
+			t.Errorf("unexpected status %q", alrt.Status)
 		}
 	}
 }
@@ -144,7 +144,7 @@ func TestData(t *testing.T) {
 		receiver    string
 		groupLabels model.LabelSet
 		routeLabels model.LabelSet
-		alerts      []*types.Alert
+		alerts      []*alert.Alert
 
 		exp *Data
 	}{
@@ -166,34 +166,30 @@ func TestData(t *testing.T) {
 			groupLabels: model.LabelSet{
 				model.LabelName("job"): model.LabelValue("foo"),
 			},
-			alerts: []*types.Alert{
-				{
-					Alert: model.Alert{
-						StartsAt: startTime,
-						Labels: model.LabelSet{
-							model.LabelName("severity"): model.LabelValue("warning"),
-							model.LabelName("job"):      model.LabelValue("foo"),
-						},
-						Annotations: model.LabelSet{
-							model.LabelName("description"): model.LabelValue("something happened"),
-							model.LabelName("runbook"):     model.LabelValue("foo"),
-						},
+			alerts: []*alert.Alert{
+				alert.New(model.Alert{
+					StartsAt: startTime,
+					Labels: model.LabelSet{
+						model.LabelName("severity"): model.LabelValue("warning"),
+						model.LabelName("job"):      model.LabelValue("foo"),
 					},
-				},
-				{
-					Alert: model.Alert{
-						StartsAt: startTime,
-						EndsAt:   endTime,
-						Labels: model.LabelSet{
-							model.LabelName("severity"): model.LabelValue("critical"),
-							model.LabelName("job"):      model.LabelValue("foo"),
-						},
-						Annotations: model.LabelSet{
-							model.LabelName("description"): model.LabelValue("something else happened"),
-							model.LabelName("runbook"):     model.LabelValue("foo"),
-						},
+					Annotations: model.LabelSet{
+						model.LabelName("description"): model.LabelValue("something happened"),
+						model.LabelName("runbook"):     model.LabelValue("foo"),
 					},
-				},
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					StartsAt: startTime,
+					EndsAt:   endTime,
+					Labels: model.LabelSet{
+						model.LabelName("severity"): model.LabelValue("critical"),
+						model.LabelName("job"):      model.LabelValue("foo"),
+					},
+					Annotations: model.LabelSet{
+						model.LabelName("description"): model.LabelValue("something else happened"),
+						model.LabelName("runbook"):     model.LabelValue("foo"),
+					},
+				}, time.Time{}, false),
 			},
 			exp: &Data{
 				Receiver: "webhook",
@@ -225,34 +221,30 @@ func TestData(t *testing.T) {
 		{
 			receiver:    "webhook",
 			groupLabels: model.LabelSet{},
-			alerts: []*types.Alert{
-				{
-					Alert: model.Alert{
-						StartsAt: startTime,
-						Labels: model.LabelSet{
-							model.LabelName("severity"): model.LabelValue("warning"),
-							model.LabelName("job"):      model.LabelValue("foo"),
-						},
-						Annotations: model.LabelSet{
-							model.LabelName("description"): model.LabelValue("something happened"),
-							model.LabelName("runbook"):     model.LabelValue("foo"),
-						},
+			alerts: []*alert.Alert{
+				alert.New(model.Alert{
+					StartsAt: startTime,
+					Labels: model.LabelSet{
+						model.LabelName("severity"): model.LabelValue("warning"),
+						model.LabelName("job"):      model.LabelValue("foo"),
 					},
-				},
-				{
-					Alert: model.Alert{
-						StartsAt: startTime,
-						EndsAt:   endTime,
-						Labels: model.LabelSet{
-							model.LabelName("severity"): model.LabelValue("critical"),
-							model.LabelName("job"):      model.LabelValue("bar"),
-						},
-						Annotations: model.LabelSet{
-							model.LabelName("description"): model.LabelValue("something else happened"),
-							model.LabelName("runbook"):     model.LabelValue("bar"),
-						},
+					Annotations: model.LabelSet{
+						model.LabelName("description"): model.LabelValue("something happened"),
+						model.LabelName("runbook"):     model.LabelValue("foo"),
 					},
-				},
+				}, time.Time{}, false),
+				alert.New(model.Alert{
+					StartsAt: startTime,
+					EndsAt:   endTime,
+					Labels: model.LabelSet{
+						model.LabelName("severity"): model.LabelValue("critical"),
+						model.LabelName("job"):      model.LabelValue("bar"),
+					},
+					Annotations: model.LabelSet{
+						model.LabelName("description"): model.LabelValue("something else happened"),
+						model.LabelName("runbook"):     model.LabelValue("bar"),
+					},
+				}, time.Time{}, false),
 			},
 			exp: &Data{
 				Receiver: "webhook",
@@ -382,6 +374,16 @@ func TestTemplateExpansion(t *testing.T) {
 			in:    `{{ . | join "," }}`,
 			data:  []string{"a", "b", "c"},
 			exp:   "a,b,c",
+		},
+		{
+			title: "Template using join with list",
+			in:    `{{ list "a" "b" "c" | join "," }}`,
+			exp:   "a,b,c",
+		},
+		{
+			title: "Template using join with mixed types",
+			in:    `{{ list 1 true "x" | join "," }}`,
+			exp:   "1,true,x",
 		},
 		{
 			title: "Text template without HTML escaping",
@@ -806,6 +808,19 @@ func TestTemplateFuncs(t *testing.T) {
 		data:  []string{"abc", "def"},
 		exp:   "abc,def",
 	}, {
+		title: "Template using join with list",
+		in:    `{{ list "abc" "def" | join "," }}`,
+		exp:   "abc,def",
+	}, {
+		title:  "Template using join with unsupported type",
+		in:     `{{ "" | join ","}}`,
+		expErr: "template: :1:8: executing \"\" at <join \",\">: error calling join: join expects a slice or array, got string",
+	}, {
+		title: "Template using join with invalid value",
+		data:  nil,
+		in:    `{{ . | join ","}}`,
+		exp:   "",
+	}, {
 		title: "Template using match",
 		in:    `{{ match "[a-z]+" "abc" }}`,
 		exp:   "true",
@@ -902,6 +917,21 @@ func TestTemplateFuncs(t *testing.T) {
 		title:  "Template using mustToDate with invalid input returns error",
 		in:     `{{ mustToDate "2006-01-02" "not-a-date" }}`,
 		expErr: `template: :1:3: executing "" at <mustToDate "2006-01-02" "not-a-date">: error calling mustToDate: parsing time "not-a-date" as "2006-01-02": cannot parse "not-a-date" as "2006"`,
+	}, {
+		title: "Template using addDuration with valid input",
+		in:    `{{ addDuration "90m" . }}`,
+		data:  time.Unix(0, 0).UTC(),
+		exp:   "5400000",
+	}, {
+		title: "Template using addDuration with pipeline",
+		in:    `{{ . | addDuration "90m" }}`,
+		data:  time.Unix(0, 0).UTC(),
+		exp:   "5400000",
+	}, {
+		title:  "Template using addDuration with invalid input returns error",
+		in:     `{{ addDuration "not-a-duration" . }}`,
+		data:   time.Unix(0, 0).UTC(),
+		expErr: `template: :1:3: executing "" at <addDuration "not-a-duration" .>: error calling addDuration: time: invalid duration "not-a-duration"`,
 	}} {
 		t.Run(tc.title, func(t *testing.T) {
 			wg := sync.WaitGroup{}
@@ -969,6 +999,47 @@ func TestDeepCopyWithTemplate(t *testing.T) {
 			input: "hello",
 			fn:    withSuffix,
 			want:  "hello-templated",
+		},
+		{
+			title: "quoted numeric string stays string",
+			input: "hello",
+			fn: TemplateFunc(func(string) (string, error) {
+				return "\"123\"", nil
+			}),
+			want: "123",
+		},
+		{
+			title: "plain string containing YAML comment syntax stays unchanged",
+			input: "issue # 1234",
+			fn:    identity,
+			want:  "issue # 1234",
+		},
+		{
+			title: "numeric value is rendered as integer",
+			input: "hello",
+			fn: TemplateFunc(func(string) (string, error) {
+				return "1234", nil
+			}),
+			want: 1234,
+		},
+		{
+			title: "quoted numeric string stays string in nested map",
+			input: map[string]any{
+				"customfield_11209": map[string]any{
+					"id": "TOKEN",
+				},
+			},
+			fn: TemplateFunc(func(s string) (string, error) {
+				if s == "TOKEN" {
+					return "\"15129\"", nil
+				}
+				return s, nil
+			}),
+			want: map[string]any{
+				"customfield_11209": map[string]any{
+					"id": "15129",
+				},
+			},
 		},
 		{
 			title: "string parsed as YAML map",
@@ -1053,16 +1124,14 @@ func BenchmarkTemplateData(b *testing.B) {
 	tmpl := &Template{ExternalURL: u}
 
 	now := time.Now()
-	alerts := make([]*types.Alert, 50)
+	alerts := make([]*alert.Alert, 50)
 	for i := range alerts {
-		alerts[i] = &types.Alert{
-			Alert: model.Alert{
-				Labels:      model.LabelSet{"alertname": "test", "job": "bench"},
-				Annotations: model.LabelSet{"summary": "test alert"},
-				StartsAt:    now,
-				EndsAt:      now.Add(time.Hour),
-			},
-		}
+		alerts[i] = alert.New(model.Alert{
+			Labels:      model.LabelSet{"alertname": "test", "job": "bench"},
+			Annotations: model.LabelSet{"summary": "test alert"},
+			StartsAt:    now,
+			EndsAt:      now.Add(time.Hour),
+		}, time.Time{}, false)
 	}
 	groupLabels := model.LabelSet{"alertname": "test"}
 
@@ -1074,21 +1143,19 @@ func BenchmarkTemplateData(b *testing.B) {
 
 func BenchmarkTypesAlerts(b *testing.B) {
 	now := time.Now()
-	alerts := make([]*types.Alert, 50)
+	alerts := make([]*alert.Alert, 50)
 	for i := range alerts {
-		alerts[i] = &types.Alert{
-			Alert: model.Alert{
-				Labels:      model.LabelSet{"alertname": "test", "job": "bench"},
-				Annotations: model.LabelSet{"summary": "test alert"},
-				StartsAt:    now,
-				EndsAt:      now.Add(time.Hour),
-			},
-		}
+		alerts[i] = alert.New(model.Alert{
+			Labels:      model.LabelSet{"alertname": "test", "job": "bench"},
+			Annotations: model.LabelSet{"summary": "test alert"},
+			StartsAt:    now,
+			EndsAt:      now.Add(time.Hour),
+		}, time.Time{}, false)
 	}
 
 	b.Run("SingleCall", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			typed := types.Alerts(alerts...)
+			typed := alert.Alerts(alerts...)
 			_ = typed.Status()
 			for range typed {
 			}
@@ -1097,8 +1164,8 @@ func BenchmarkTypesAlerts(b *testing.B) {
 
 	b.Run("DuplicateCall", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = types.Alerts(alerts...).Status()
-			for range types.Alerts(alerts...) {
+			_ = alert.Alerts(alerts...).Status()
+			for range alert.Alerts(alerts...) {
 			}
 		}
 	})
