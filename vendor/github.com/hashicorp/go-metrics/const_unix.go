@@ -1,7 +1,8 @@
-// Copyright IBM Corp. 2013, 2025
+// Copyright (c) HashiCorp, Inc.
 // SPDX-License-Identifier: MIT
 
 //go:build !windows && !js
+// +build !windows,!js
 
 package metrics
 
